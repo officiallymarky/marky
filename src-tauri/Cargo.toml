@@ -1,6 +1,6 @@
 [package]
 name = "marky"
-version = "0.12.7"
+version = "0.12.8"
 description = "Markdown Editor"
 authors = ["you"]
 edition = "2021"
@@ -15,23 +15,23 @@ name = "marky_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "~2.7", features = [] }
+tauri-build = { version = "~2.8", features = [] }
 
 [dependencies]
-tauri = { version = "~2.12", features = [] }
+tauri = { version = "~2.13", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri-plugin-dialog = "~2.8"
+tauri-plugin-dialog = "~2.9"
 percent-encoding = "2.3.2" # Decode file paths in marky-image protocol requests.
 
 [target.'cfg(unix)'.dependencies]
 xattr = "1.6.1" # Preserve ACLs and extended attributes during atomic saves.
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18.2"
+gtk = "0.19"
 # Filters WebKit's default context menu (see the context-menu handler in lib.rs).
-# Must stay on the same major version wry builds against (2.x).
-webkit2gtk = "2.0"
+# Must stay on the same major version wry builds against (3.x).
+webkit2gtk = "3"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

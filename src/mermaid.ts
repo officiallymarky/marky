@@ -150,10 +150,7 @@ class MermaidBlockView {
         securityLevel: "strict",
         // HTML labels never embed images. Image-shape metadata is checked
         // separately before draw, where Mermaid starts its image requests.
-        dompurifyConfig: {
-          FORBID_TAGS: ["img", "style"],
-          FORBID_ATTR: ["style"],
-        },
+        imageLabels: false,
         theme: document.documentElement.classList.contains("dark")
           ? "dark"
           : "default",
@@ -163,21 +160,11 @@ class MermaidBlockView {
       if (remote && !remoteImagesAllowed()) {
         throw new Error("Remote images are disabled. Use View → Remote Images to render this diagram.");
       }
-      // Mermaid sanitizes its SVG output (DOMPurify, securityLevel "strict").
-      // Pass this view's element as the render container: with no container,
-      // mermaid appends a temporary render div to <body>, which is a flex
-      // column — the extra in-flow child redistributes the layout for the
-      // frames the async render takes, visibly jolting the page (the
-      // theme-switch statusbar flicker). A container keeps the temp element
-      // out of the body's flow.
-      // WebKit measures HTML labels at zero height under display:none.
-      // Keep the pane measurable without painting Mermaid's temporary DOM.
-      this.diagramEl.style.visibility = "hidden";
-      this.diagramEl.hidden = false;
+      // Mermaid 13 renders inert SVG from the parsed diagram without touching
+      // the document; the result is inserted only after the shape check below.
       const { svg } = await mermaid.render(
         `marky-mermaid-${nextMermaidId++}`,
         text,
-        this.diagramEl,
       );
       if (seq !== this.renderSeq) return; // a newer render superseded us
       this.diagramEl.replaceChildren(parseSanitizedMermaidSvg(svg));
@@ -190,8 +177,6 @@ class MermaidBlockView {
         err instanceof Error ? err.message : String(err);
       this.errorEl.hidden = false;
       this.diagramEl.hidden = true;
-    } finally {
-      this.diagramEl.style.removeProperty("visibility");
     }
   }
 

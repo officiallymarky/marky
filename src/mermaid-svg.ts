@@ -1,7 +1,7 @@
 /**
- * Import Mermaid's already-sanitized output as one SVG, never arbitrary HTML.
- * This is an artifact-shape check, not a substitute for Mermaid's DOMPurify pass.
- * Use the HTML parser so legitimate foreignObject labels keep HTML void elements.
+ * Import Mermaid's inert SVG output as one SVG, never arbitrary HTML.
+ * Mermaid 13 builds SVG from parsed data without an HTML sanitizer; this is an
+ * artifact-shape check, not a substitute for Mermaid's output guarantees.
  */
 export function parseSanitizedMermaidSvg(svg: string): SVGSVGElement {
   const parsed = new DOMParser().parseFromString(svg, "text/html");

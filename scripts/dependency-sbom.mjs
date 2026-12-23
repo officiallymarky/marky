@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Emit a CycloneDX SBOM for npm dependencies that mermaid and
-// @mermaid-js/parser bundle into their shipped production ES module chunks.
+// Emit a CycloneDX SBOM for npm dependencies that mermaid bundles into its
+// shipped production ES module chunks.
 //
 // Those bundles carry pnpm store provenance (".pnpm/name@version/node_modules/"
 // paths) in module comments and, for chunks stripped of comments, in the
@@ -9,10 +9,12 @@
 // makes them visible.
 //
 // Scope, deliberately narrow and disclosed in the SBOM properties:
-// - only the shipped dist ESM chunks of the two target packages are scanned;
+// - only the shipped dist ESM chunks of mermaid are scanned;
 // - only dependencies whose provenance is embedded in those chunks are
 //   inventoried - a target without extractable provenance is a hard failure,
-//   unknown bundled code is never presented as clean;
+//   unless its manifest declares only first-party @mermaid-js packages (which
+//   are themselves in pnpm-lock.yaml); unknown bundled code is never presented
+//   as clean;
 // - no source bodies or secrets are emitted, only package names and versions.
 //
 // Run with: node scripts/dependency-sbom.mjs <output.json>
@@ -50,56 +52,28 @@ function die(message) {
 }
 
 // Resolve a package through Node resolution (never fixed version directories)
-// and return its manifest and package directory. `require.resolve` honors the
-// exports map when its conditions allow it (mermaid); otherwise fall back to
-// Node's own node_modules ancestor walk, which is how Node itself searches
-// when no export condition matches (@mermaid-js/parser only publishes an
-// "import" condition and is a dependency of mermaid rather than the app, so
-// pnpm does not hoist it to the project root).
+// and return its manifest and package directory.
 function resolvePackage(name, require, fromDir = root) {
   let entry;
-  if (require) {
-    try {
-      entry = require.resolve(name);
-    } catch {
-      entry = undefined;
-    }
-  }
-  let dir = entry ? dirname(entry) : fromDir;
-  if (!entry) {
-    for (;;) {
-      const candidate = join(dir, "node_modules", name);
-      if (existsSync(join(candidate, "package.json"))) {
-        dir = candidate;
-        break;
-      }
-      const parent = dirname(dir);
-      if (parent === dir) die(`cannot resolve ${name} from ${fromDir}`);
-      dir = parent;
-    }
-  } else {
-    dir = dirname(entry);
-    for (;;) {
-      try {
-        JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-        break;
-      } catch {
-        const parent = dirname(dir);
-        if (parent === dir) die(`no package.json found above the resolved entry of ${name}`);
-        dir = parent;
-      }
-    }
-  }
-  let manifest;
   try {
-    manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    entry = require.resolve(name);
   } catch (error) {
-    die(`cannot read the package.json of ${name}: ${error.message}`);
+    die(`cannot resolve ${name} from ${fromDir}: ${error.message}`);
   }
-  if (manifest.name !== name || typeof manifest.version !== "string") {
-    die(`invalid package identity for ${name} at ${dir}`);
+  let dir = dirname(entry);
+  for (; ;) {
+    try {
+      const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      if (manifest.name === name && typeof manifest.version === "string") {
+        return { name, dir, manifest };
+      }
+    } catch {
+      // Keep walking up until the resolved entry's package.json is found.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) die(`no package.json found above the resolved entry of ${name}`);
+    dir = parent;
   }
-  return { name, dir, manifest };
 }
 
 // The package's ES module entry point from its manifest, whose directory
@@ -127,6 +101,13 @@ function collectChunks(dir, out = []) {
 // only for chunks without any comment provenance do we fall back to the
 // sibling source map's "sources" entries (the maps are large and carry full
 // source bodies, so they are parsed only when the comments are not adequate).
+function hasOnlyFirstPartyDependencies(manifest) {
+  const dependencies = manifest.dependencies;
+  if (dependencies === undefined) return true;
+  if (typeof dependencies !== "object" || dependencies === null || Array.isArray(dependencies)) return false;
+  return Object.keys(dependencies).every((name) => name.startsWith("@mermaid-js/"));
+}
+
 function extractProvenance(target) {
   const chunks = collectChunks(target.entry);
   if (chunks.length === 0) die(`no shipped .mjs chunks found under ${target.entry}`);
@@ -162,10 +143,10 @@ function extractProvenance(target) {
       silent.push(relative(target.entry, chunk));
     }
   }
-  if (found.size === 0) {
+  if (found.size === 0 && !hasOnlyFirstPartyDependencies(target.manifest)) {
     die(
       `no bundled provenance could be extracted from ${target.name} chunks ` +
-        `(${chunks.length} scanned); refusing to present unknown bundled code as clean`,
+      `(${chunks.length} scanned); refusing to present unknown bundled code as clean`,
     );
   }
   return { target, chunks: chunks.length, viaComments, viaMaps, silent, found };
@@ -175,12 +156,9 @@ const output = process.argv[2];
 if (!output) die("usage: node scripts/dependency-sbom.mjs <output.json>");
 
 const mermaid = resolvePackage("mermaid", projectRequire);
-// @mermaid-js/parser is a dependency of mermaid, not of the app, so pnpm does
-// not hoist it to the project root; resolve it from mermaid's own location.
-const parser = resolvePackage("@mermaid-js/parser", undefined, mermaid.dir);
 
 const app = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-const results = [mermaid, parser].map((target) => extractProvenance({ ...target, entry: esmEntryDir(target) }));
+const results = [mermaid].map((target) => extractProvenance({ ...target, entry: esmEntryDir(target) }));
 const components = new Map();
 const bom = {
   bomFormat: "CycloneDX",
@@ -192,10 +170,11 @@ const bom = {
       {
         name: "marky:sbom:scope",
         value:
-          "Embedded npm dependencies of mermaid and @mermaid-js/parser only, " +
-          "extracted from their shipped production ES module chunks. This is " +
-          "not a full application SBOM; lockfile-declared dependencies are " +
-          "covered by pnpm audit and OSV-Scanner instead.",
+          "Embedded npm dependencies of mermaid only, extracted from its " +
+          "shipped production ES module chunks. This is not a full application " +
+          "SBOM; lockfile-declared dependencies (including mermaid's own " +
+          "@mermaid-js/* dependencies) are covered by pnpm audit and " +
+          "OSV-Scanner instead.",
       },
       {
         name: "marky:sbom:extraction",
@@ -210,7 +189,8 @@ const bom = {
         value:
           "Chunks without extractable provenance are not inventoried and are " +
           "not counted as clean; the dependency-security recipe fails if a " +
-          "target yields no provenance at all.",
+          "target yields no provenance and declares dependencies outside " +
+          "@mermaid-js/*.",
       },
     ],
   },
@@ -249,8 +229,8 @@ writeFileSync(output, `${JSON.stringify(bom, null, 2)}\n`);
 for (const { target, chunks, viaComments, viaMaps, silent, found } of results) {
   console.log(
     `${target.name}@${target.manifest.version}: ${chunks} chunks scanned ` +
-      `(${viaComments} via comments, ${viaMaps} via sourcemaps, ${silent.length} without provenance), ` +
-      `${found.size} bundled packages inventoried`,
+    `(${viaComments} via comments, ${viaMaps} via sourcemaps, ${silent.length} without provenance), ` +
+    `${found.size} bundled packages inventoried`,
   );
 }
 console.log(`CycloneDX SBOM with ${bom.components.length} components written to ${output}`);

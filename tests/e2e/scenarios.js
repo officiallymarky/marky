@@ -63,7 +63,7 @@ const settledValue = async (value, timeout = 3000) => {
 /** Polls `value()` until it is truthy; null when the deadline passes. */
 const waitForValue = async (value, timeout = 5000) => {
   const deadline = Date.now() + timeout;
-  for (;;) {
+  for (; ;) {
     const found = value();
     if (found) return found;
     if (Date.now() >= deadline) return null;
@@ -476,7 +476,7 @@ export async function runScenarios(harness) {
         const candidate = document.querySelector("#editor .mermaid-render svg");
         return visible(candidate) ? candidate : null;
       });
-      const labels = [...(svg?.querySelectorAll("foreignObject") ?? [])].map((element) => ({
+      const labels = [...(svg?.querySelectorAll("text") ?? [])].map((element) => ({
         text: element.textContent.trim(),
         width: element.getBoundingClientRect().width,
         height: element.getBoundingClientRect().height,
@@ -568,7 +568,7 @@ export async function runScenarios(harness) {
     expect(
       "a relative image loads through the marky-image protocol",
       image("local")?.getAttribute("src") ===
-        `marky-image://localhost/${encodeURIComponent("/tmp/pictures/img/a.png")}`,
+      `marky-image://localhost/${encodeURIComponent("/tmp/pictures/img/a.png")}`,
       image("local")?.getAttribute("src"),
     );
     expect(
@@ -608,12 +608,16 @@ export async function runScenarios(harness) {
     );
     expect(
       "the label cannot embed an image",
-      !rendered?.querySelector("img"),
+      !rendered?.querySelector("img") && !rendered?.querySelector("image"),
       rendered?.innerHTML.slice(0, 400),
     );
+    const remoteReferences = [...(rendered?.querySelectorAll("*") ?? [])].filter((element) =>
+      [...element.attributes].some((attribute) => attribute.value.includes("mermaid-remote.invalid")),
+    );
     expect(
-      "no remote URL reaches the rendered diagram",
-      !(rendered?.innerHTML ?? "").includes("mermaid-remote.invalid"),
+      "no element references the remote URL",
+      remoteReferences.length === 0,
+      remoteReferences.map((element) => element.outerHTML).join("\\n").slice(0, 400),
     );
   });
 

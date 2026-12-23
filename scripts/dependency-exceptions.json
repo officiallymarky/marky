@@ -1,38 +1,4 @@
 {
   "version": 1,
-  "exceptions": [
-    {
-      "id": "RUSTSEC-2024-0429",
-      "name": "glib",
-      "version": "0.18.5",
-      "ecosystem": "crates.io",
-      "source": { "type": "lockfile", "path": "src-tauri/Cargo.lock" },
-      "approvedAt": "2026-11-09T00:00:00.000Z",
-      "expiresAt": "2026-12-09T00:00:00.000Z",
-      "reason": "Owner accepted the residual memory-safety risk temporarily. No affected VariantStrIter/array_iter_str callers were found in marky or inspected dependency sources; this is bounded source evidence, not proof of non-exploitability. Re-review if native usage changes.",
-      "tracking": "https://github.com/officiallymarky/marky/issues/2"
-    },
-    {
-      "id": "RUSTSEC-2024-0370",
-      "name": "proc-macro-error",
-      "version": "1.0.4",
-      "ecosystem": "crates.io",
-      "source": { "type": "lockfile", "path": "src-tauri/Cargo.lock" },
-      "approvedAt": "2026-11-09T00:00:00.000Z",
-      "expiresAt": "2026-12-09T00:00:00.000Z",
-      "reason": "Owner temporarily accepted an unmaintained compile-time GTK/GLib macro helper. This is a maintenance advisory, not a demonstrated runtime exploit; replacement remains required.",
-      "tracking": "https://github.com/officiallymarky/marky/issues/3"
-    },
-    {
-      "id": "RUSTSEC-2026-0543",
-      "name": "chrono",
-      "version": "0.4.45",
-      "ecosystem": "crates.io",
-      "source": { "type": "lockfile", "path": "src-tauri/Cargo.lock" },
-      "approvedAt": "2026-11-28T00:00:00.000Z",
-      "expiresAt": "2026-12-31T00:00:00.000Z",
-      "reason": "chrono is an optional serde_with dependency; the chrono feature is not enabled and cargo tree shows no active path. RUSTSEC-2026-0543 is an unmaintained-only advisory with no fixed release; no chrono code is compiled or shipped. Revisit when serde_with or Tauri drops the optional dependency.",
-      "tracking": "https://rustsec.org/advisories/RUSTSEC-2026-0543.html"
-    }
-  ]
+  "exceptions": []
 }
