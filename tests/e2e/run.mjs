@@ -326,7 +326,9 @@ try {
     }
   }
   if (profile) {
-    await rm(profile, { recursive: true, force: true }).catch((error) => {
+    // Chrome helpers can finish writing to Default after the browser exits.
+    // Retry transient removal errors, but still fail if the profile remains.
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch((error) => {
       console.error(`could not remove the browser profile ${profile}: ${error.message}`);
       process.exitCode = 1;
     });
