@@ -77,7 +77,7 @@ function closingRun(markdown: string, from: number, length: number): number {
   return -1;
 }
 
-/** Every `[start, end)` region of `markdown` that holds code. */
+/** Mask code and literal placeholder runs, preserving their relative order. */
 function codeRegions(markdown: string): { start: number; end: number }[] {
   const regions: { start: number; end: number }[] = [];
   let index = 0;
@@ -107,13 +107,20 @@ function codeRegions(markdown: string): { start: number; end: number }[] {
       lineStart = false;
       continue;
     }
+    if (markdown[index] === PLACEHOLDER) {
+      const start = index;
+      while (markdown[index] === PLACEHOLDER) index++;
+      regions.push({ start, end: index });
+      lineStart = false;
+      continue;
+    }
     lineStart = markdown[index] === "\n";
     index += 1;
   }
   return regions;
 }
 
-/** Stands in for a code region; no Markdown source contains a NUL. */
+/** Stands in for one protected region. */
 const PLACEHOLDER = "\u0000";
 
 /**
@@ -123,7 +130,6 @@ const PLACEHOLDER = "\u0000";
 export function restoreMarkdownMarkers(markdown: string): string {
   const regions = codeRegions(markdown);
   if (!regions.length) return restoreFootnoteRefs(restoreAlertMarkers(markdown));
-  const code = regions.map(({ start, end }) => markdown.slice(start, end));
   let masked = "";
   let cursor = 0;
   for (const { start, end } of regions) {
@@ -136,10 +142,12 @@ export function restoreMarkdownMarkers(markdown: string): string {
   const restored = restoreFootnoteRefs(restoreAlertMarkers(masked));
   let out = "";
   cursor = 0;
-  for (const region of code) {
+  for (const { start, end } of regions) {
     const at = restored.indexOf(PLACEHOLDER, cursor);
-    if (at < 0) break;
-    out += restored.slice(cursor, at) + region;
+    if (at < 0) {
+      throw new Error("Could not restore Markdown code regions");
+    }
+    out += restored.slice(cursor, at) + markdown.slice(start, end);
     cursor = at + PLACEHOLDER.length;
   }
   return out + restored.slice(cursor);

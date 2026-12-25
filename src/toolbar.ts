@@ -50,13 +50,23 @@ interface SelectionToolbar {
   closePopovers(): void;
 }
 
+/** Only the built-in toolbar glyphs are markup. Labels stay plain text. */
+function toolbarIcon(markup: string): SVGSVGElement {
+  const parsed = new DOMParser().parseFromString(markup, "text/html");
+  const icon = parsed.body.firstElementChild;
+  if (!(icon instanceof SVGSVGElement) || parsed.body.childElementCount !== 1) {
+    throw new Error("Expected a single toolbar SVG icon");
+  }
+  return document.adoptNode(icon);
+}
+
 function button(content: string, title: string, className = ""): HTMLButtonElement {
   const el = document.createElement("button");
   el.type = "button";
   el.className = `tb-btn ${className}`.trim();
   el.title = title;
   el.setAttribute("aria-label", title);
-  if (content.startsWith("<svg")) el.innerHTML = content;
+  if (content.startsWith("<svg")) el.append(toolbarIcon(content));
   else el.textContent = content;
   return el;
 }
@@ -76,8 +86,9 @@ function separator(): HTMLElement {
 export function createSelectionToolbar(options: {
   view: EditorView;
   actions: ToolbarActions;
+  onError?: (error: unknown) => void;
 }): { destroy(): void } {
-  const { view, actions } = options;
+  const { view, actions, onError } = options;
 
   const root = document.createElement("div");
   root.className = "selection-toolbar";
@@ -92,7 +103,12 @@ export function createSelectionToolbar(options: {
   };
 
   const run = (action: () => void): void => {
-    action();
+    try {
+      action();
+    } catch (error) {
+      if (!onError) throw error;
+      onError(error);
+    }
     view.focus();
     refresh();
   };
@@ -196,7 +212,7 @@ export function createSelectionToolbar(options: {
     if (icon) {
       const glyph = document.createElement("span");
       glyph.className = "tb-menu-icon";
-      glyph.innerHTML = icon;
+      glyph.append(toolbarIcon(icon));
       item.append(glyph);
     }
     item.append(label);

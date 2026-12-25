@@ -111,15 +111,19 @@ change; a file modified in place during reading is rejected rather than accepted
 as a trustworthy baseline.
 
 Closing a document with unsaved changes offers **Save**, **Close without saving**,
-or **Keep editing**. Read-only files are rejected on save. Atomic replacement is
-used where file metadata can be preserved; files that require in-place writes,
-such as hard-linked files, retain that behavior.
+or **Keep editing**. Saving stops if marky cannot lock an existing document,
+verify its version, create a replacement, or preserve ownership, permissions
+or known extended attributes. Use **Save As** to choose another destination.
+Hard-linked files are written in place so all their names keep the same content.
 
 Atomic saves sync file contents before replacement, then flush the parent
 directory on Unix and Windows. Windows opens the directory with write access
 and backup semantics before flushing it with `FlushFileBuffers`. Flush failures
 are reported, not silently ignored. The recent-files list uses the same strategy.
 Durability still depends on the filesystem and storage honoring flush requests.
+
+If the rich editor fails to open a document after loading it, marky reports the
+error and shows the source. Save any edits before reopening the document.
 
 ### Crash recovery
 
@@ -196,6 +200,10 @@ and failed opens do not change the list, and a missing file reports an error
 without replacing the current document. Untitled documents and unsaved recovery
 copies are not listed until saved. **Clear Recent Files** clears only the list,
 not the documents.
+
+If the recent-files list is damaged, marky reports the error rather than
+overwriting it. Opening and saving documents still work. To start a fresh
+list, quit marky and move `recent-files/list.json` out of the app data directory.
 
 ### Table of contents
 
@@ -295,6 +303,8 @@ also limits the UI-check step to ten minutes.
 
 `just scan` runs dependency and secret checks separately and requires
 `osv-scanner` and `betterleaks`. Use `just --list` to see all available recipes.
+The pre-commit hook blocks dependency and release changes if the dependency
+scanner is missing or fails.
 
 ### Project structure
 

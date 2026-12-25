@@ -62,7 +62,7 @@ impl Geometry {
         Ok(Self {
             width: size.width,
             height: size.height,
-            position: window.outer_position().ok(),
+            position: Some(window.outer_position()?),
             maximized: window.is_maximized()?,
         })
     }
@@ -153,19 +153,19 @@ fn contains(x: i32, y: i32, width: u32, height: u32, position: PhysicalPosition<
 
 pub(crate) fn install(window: &WebviewWindow, path: std::path::PathBuf) -> tauri::Result<()> {
     let mut geometry = Geometry::capture(window)?;
-    match Geometry::load(&path) {
-        Ok(Some(mut saved)) => match saved.restore(window) {
-            Ok(()) => geometry = saved,
-            Err(error) => eprintln!("cannot restore window geometry: {error}"),
-        },
-        Ok(None) => {}
-        Err(error) => eprintln!("cannot read window geometry: {error}"),
+    if let Some(mut saved) = Geometry::load(&path)? {
+        saved.restore(window)?;
+        geometry = saved;
     }
     let geometry = Mutex::new(geometry);
     let tracked = window.clone();
     window.on_window_event(move |event| {
-        let Ok(mut geometry) = geometry.lock() else {
-            return;
+        let mut geometry = match geometry.lock() {
+            Ok(geometry) => geometry,
+            Err(error) => {
+                eprintln!("cannot update window geometry: {error}");
+                return;
+            }
         };
         match event {
             WindowEvent::Destroyed => {

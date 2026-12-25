@@ -45,13 +45,14 @@ export function resolveTheme(
   stored: string | null,
   prefersDark: boolean,
 ): ThemeDefinition {
-  return (
-    THEMES.find((theme) => theme.id === stored) ??
-    themeById(prefersDark ? "dark" : "light")
-  );
+  if (stored === null) return themeById(prefersDark ? "dark" : "light");
+  const theme = THEMES.find((candidate) => candidate.id === stored);
+  if (!theme) throw new Error(`Unknown theme: ${stored}`);
+  return theme;
 }
 
 export function nextTheme(current: ThemeId): ThemeDefinition {
   const index = THEMES.findIndex((theme) => theme.id === current);
+  if (index < 0) throw new Error(`Unknown theme: ${current}`);
   return THEMES[(index + 1) % THEMES.length];
 }

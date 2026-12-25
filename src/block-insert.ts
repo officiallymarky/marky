@@ -39,7 +39,10 @@ export function insertBlockTr(
   node: ProsemirrorNode,
 ): Transaction {
   const tr = state.tr.replaceSelectionWith(node);
-  const start = insertedNodePos(tr, node) ?? state.selection.from;
+  const start = insertedNodePos(tr, node);
+  if (start === null) {
+    throw new Error(`Inserted block "${node.type.name}" is missing from the document`);
+  }
   const next = Selection.findFrom(tr.doc.resolve(start), 1, true);
   if (next) {
     tr.setSelection(next);
@@ -59,7 +62,10 @@ export function insertBlockInsideTr(
   node: ProsemirrorNode,
 ): Transaction {
   const tr = state.tr.replaceSelectionWith(node);
-  const start = insertedNodePos(tr, node) ?? state.selection.from;
+  const start = insertedNodePos(tr, node);
+  if (start === null) {
+    throw new Error(`Inserted block "${node.type.name}" is missing from the document`);
+  }
   tr.setSelection(TextSelection.create(tr.doc, start + node.nodeSize - 2));
   return tr.scrollIntoView();
 }

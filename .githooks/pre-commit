@@ -20,16 +20,16 @@ if ! command -v betterleaks >/dev/null 2>&1; then
 fi
 just secrets-staged
 
-staged=$(git diff --cached --name-only --diff-filter=ACMR)
-dependency_files=$(printf '%s\n' "$staged" | grep -E '^(package\.json|pnpm-lock\.yaml|src-tauri/Cargo\.(toml|lock)|src-tauri/tauri\.conf\.json|\.github/workflows/)' || true)
+dependency_files=$(git diff --cached --name-only -- package.json pnpm-lock.yaml \
+    src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json .github/workflows/)
 if [ -z "$dependency_files" ]; then
     echo "dependency scan skipped: no dependency or release files staged"
     exit 0
 fi
 
 if ! command -v osv-scanner >/dev/null 2>&1; then
-    echo "dependency scan skipped: osv-scanner is not installed"
-    exit 0
+    echo "dependency scan cannot run: osv-scanner is not installed" >&2
+    exit 1
 fi
 
 just dependency-security

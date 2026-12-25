@@ -67,14 +67,26 @@ impl RecentStore {
         let result = (|| {
             let target = self.root.join("list.json");
             let mut paths: Vec<String> = match fs::read(&target) {
-                // A damaged or foreign list must not wedge the feature: start
-                // over instead of failing every open, save and clear.
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("recent files list is corrupt: {error}"),
+                    )
+                })?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error),
             };
-            if paths.len() > LIMIT || paths.iter().any(|path| !Path::new(path).is_absolute()) {
-                paths.clear();
+            if paths.len() > LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("recent files list has more than {LIMIT} entries"),
+                ));
+            }
+            if paths.iter().any(|path| !Path::new(path).is_absolute()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "recent files list contains a path that is not absolute",
+                ));
             }
             match change {
                 Access::Read => return Ok(paths),
@@ -94,7 +106,15 @@ impl RecentStore {
             Ok(paths)
         })();
         let unlocked = guard.unlock();
-        result.and_then(|paths| unlocked.map(|()| paths))
+        match (result, unlocked) {
+            (Ok(paths), Ok(())) => Ok(paths),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(io::Error::new(
+                error.kind(),
+                format!("{error}; recent files guard cannot be released: {cleanup}"),
+            )),
+        }
     }
 }
 
@@ -171,7 +191,7 @@ pub(crate) fn clear_recent_documents(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::RecentStore;
+    use super::{RecentStore, LIMIT};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,19 +305,49 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_recent_list_is_discarded_instead_of_blocking_history() {
+    fn a_corrupt_recent_list_is_reported_without_overwriting_it() {
         let fixture = Fixture::new();
         let store = fixture.store();
         let list = fixture.0.join("recent").join("list.json");
         let path = fixture.document("notes.md");
 
         fs::write(&list, "{not json").unwrap();
-        assert_eq!(store.paths().unwrap(), Vec::<String>::new());
-        store.remember(&path).unwrap();
-        assert_eq!(store.paths().unwrap(), vec![path.to_str().unwrap()]);
+        let corrupt = store.paths().unwrap_err();
+        assert_eq!(corrupt.kind(), std::io::ErrorKind::InvalidData);
+        assert!(corrupt.to_string().contains("corrupt"));
+        assert_eq!(fs::read_to_string(&list).unwrap(), "{not json");
+        assert!(store.remember(&path).is_err());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "{not json");
+        assert!(store.clear().is_err());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "{not json");
 
-        // Valid JSON that is not a usable absolute-path list is discarded too.
         fs::write(&list, r#"["relative.md"]"#).unwrap();
-        assert_eq!(store.paths().unwrap(), Vec::<String>::new());
+        let relative = store.paths().unwrap_err();
+        assert_eq!(relative.kind(), std::io::ErrorKind::InvalidData);
+        assert!(relative.to_string().contains("not absolute"));
+        assert_eq!(fs::read_to_string(&list).unwrap(), r#"["relative.md"]"#);
+    }
+
+    #[test]
+    fn an_oversized_recent_list_is_reported_without_truncating_it() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let list = fixture.0.join("recent").join("list.json");
+        let paths: Vec<String> = (0..=LIMIT)
+            .map(|index| {
+                fixture
+                    .document(&format!("{index}.md"))
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let stored = serde_json::to_string(&paths).unwrap();
+        fs::write(&list, &stored).unwrap();
+
+        let error = store.paths().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("more than"));
+        assert_eq!(fs::read_to_string(&list).unwrap(), stored);
     }
 }

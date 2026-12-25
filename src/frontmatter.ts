@@ -68,7 +68,8 @@ export function parseScalar(raw: string): string | null {
     try {
       const title: unknown = JSON.parse(value.slice(0, end + 1));
       return typeof title === "string" && title.trim() ? title.trim() : null;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
       return null;
     }
   }

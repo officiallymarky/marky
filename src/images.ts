@@ -27,7 +27,8 @@ function filePath(url: URL): string | null {
   try {
     const path = decodeURIComponent(url.pathname);
     return /^\/[a-z]:\//i.test(path) ? path.slice(1) : path;
-  } catch {
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error;
     return null;
   }
 }
@@ -55,7 +56,8 @@ export function imageSource(src: string, documentPath: string | null): ImageSour
     const url = new URL(drive ? `/${reference}` : reference, fileUrl(documentPath ?? "/"));
     const path = filePath(url);
     return path ? { kind: "file", path } : { kind: "none" };
-  } catch {
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
     return { kind: "none" };
   }
 }
@@ -66,7 +68,11 @@ const refreshImages = () => document.dispatchEvent(new Event(IMAGES_CHANGED_EVEN
 
 /** Remote images reveal the reader to their host, so they load only on request. */
 export function remoteImagesAllowed(): boolean {
-  return localStorage.getItem(REMOTE_KEY) === "1";
+  const stored = localStorage.getItem(REMOTE_KEY);
+  if (stored === null) return false;
+  if (stored === "1") return true;
+  if (stored === "0") return false;
+  throw new Error(`Unknown remote-image setting: ${stored}`);
 }
 
 export function setRemoteImagesAllowed(allowed: boolean): void {
@@ -90,23 +96,36 @@ class ImageView {
   private render = () => {
     const { src, alt, title } = this.node.attrs as Record<"src" | "alt" | "title", string>;
     const source = imageSource(src, documentPath);
-    const blocked = source.kind === "remote" && !remoteImagesAllowed();
+    let policyError: Error | null = null;
+    let blocked = false;
+    if (source.kind === "remote") {
+      try {
+        blocked = !remoteImagesAllowed();
+      } catch (error) {
+        policyError = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    const withheld = blocked || policyError !== null;
     const url =
       source.kind === "file"
         ? convertFileSrc(source.path, IMAGE_SCHEME)
-        : source.kind === "none" || blocked
+        : source.kind === "none" || withheld
           ? ""
           : source.url;
     this.image.alt = alt;
     this.image.title = title;
-    this.image.hidden = blocked;
+    this.image.hidden = withheld;
     if (!url) this.image.removeAttribute("src");
     else if (this.image.getAttribute("src") !== url) this.image.src = url;
-    this.placeholder.hidden = !blocked;
-    this.placeholder.textContent = alt || "Remote image";
-    this.placeholder.title = blocked
-      ? `Not loaded: ${src}\nView → Remote Images loads images from the web.`
-      : "";
+    this.placeholder.hidden = !withheld;
+    this.placeholder.textContent = policyError
+      ? "Remote image setting unreadable"
+      : alt || "Remote image";
+    this.placeholder.title = policyError
+      ? `${src}\n${policyError.message}`
+      : blocked
+        ? `Not loaded: ${src}\nView → Remote Images loads images from the web.`
+        : "";
   };
 
   constructor(node: ProseNode) {

@@ -22,7 +22,7 @@
 // recipe); it must never be committed.
 
 import { createRequire } from "node:module";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,7 +31,7 @@ const projectRequire = createRequire(join(root, "package.json"));
 
 // pnpm store directory keys look like "name@1.2.3", "name@1.2.3_peer@2.0.0",
 // or "name@1.2.3_patch_hash=...". Scoped names are stored with "+" for "/".
-const PNPM_PATH = /node_modules\/\.pnpm\/([^/"\s\\]+)\/node_modules\/[^/"\s\\]+/g;
+const PNPM_PATH = /node_modules\/\.pnpm\/([^/"\s\\]*@[^/"\s\\]+)\/node_modules\/[^/"\s\\]+/g;
 
 
 function parseStoreKey(key) {
@@ -62,13 +62,16 @@ function resolvePackage(name, require, fromDir = root) {
   }
   let dir = dirname(entry);
   for (; ;) {
+    let manifest = null;
     try {
-      const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-      if (manifest.name === name && typeof manifest.version === "string") {
-        return { name, dir, manifest };
+      manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        die(`cannot read package.json above the resolved entry of ${name} at ${dir}: ${error.message}`);
       }
-    } catch {
-      // Keep walking up until the resolved entry's package.json is found.
+    }
+    if (manifest !== null && manifest.name === name && typeof manifest.version === "string") {
+      return { name, dir, manifest };
     }
     const parent = dirname(dir);
     if (parent === dir) die(`no package.json found above the resolved entry of ${name}`);
@@ -102,10 +105,15 @@ function collectChunks(dir, out = []) {
 // sibling source map's "sources" entries (the maps are large and carry full
 // source bodies, so they are parsed only when the comments are not adequate).
 function hasOnlyFirstPartyDependencies(manifest) {
-  const dependencies = manifest.dependencies;
-  if (dependencies === undefined) return true;
-  if (typeof dependencies !== "object" || dependencies === null || Array.isArray(dependencies)) return false;
-  return Object.keys(dependencies).every((name) => name.startsWith("@mermaid-js/"));
+  let declared = false;
+  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    const dependencies = manifest[field];
+    if (dependencies === undefined) continue;
+    if (typeof dependencies !== "object" || dependencies === null || Array.isArray(dependencies)) return false;
+    if (Object.keys(dependencies).length > 0) declared = true;
+    if (!Object.keys(dependencies).every((name) => name.startsWith("@mermaid-js/"))) return false;
+  }
+  return declared;
 }
 
 function extractProvenance(target) {
@@ -114,7 +122,8 @@ function extractProvenance(target) {
   const found = new Map();
   const add = (key) => {
     const parsed = parseStoreKey(key);
-    if (parsed) found.set(`${parsed.name}@${parsed.version}`, parsed);
+    if (!parsed) die(`cannot parse pnpm store key ${JSON.stringify(key)} in ${target.name}`);
+    found.set(`${parsed.name}@${parsed.version}`, parsed);
   };
   let viaComments = 0;
   let viaMaps = 0;
@@ -127,15 +136,23 @@ function extractProvenance(target) {
       continue;
     }
     const map = `${chunk}.map`;
-    let sources = [];
-    if (existsSync(map)) {
-      try {
-        sources = JSON.parse(readFileSync(map, "utf8")).sources ?? [];
-      } catch (error) {
-        die(`cannot read source map ${map}: ${error.message}`);
-      }
+    let parsedMap;
+    try {
+      parsedMap = JSON.parse(readFileSync(map, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") die(`cannot read source map ${map}: ${error.message}`);
+      silent.push(relative(target.entry, chunk));
+      continue;
     }
-    const mapKeys = storeKeysIn(sources.join("\n"));
+    if (
+      parsedMap === null ||
+      typeof parsedMap !== "object" ||
+      !Array.isArray(parsedMap.sources) ||
+      parsedMap.sources.some((source) => typeof source !== "string")
+    ) {
+      die(`source map ${map} has no valid sources array`);
+    }
+    const mapKeys = storeKeysIn(parsedMap.sources.join("\n"));
     if (mapKeys.length > 0) {
       viaMaps++;
       mapKeys.forEach(add);
@@ -143,10 +160,16 @@ function extractProvenance(target) {
       silent.push(relative(target.entry, chunk));
     }
   }
-  if (found.size === 0 && !hasOnlyFirstPartyDependencies(target.manifest)) {
+  if (silent.length > 0 && !hasOnlyFirstPartyDependencies(target.manifest)) {
     die(
-      `no bundled provenance could be extracted from ${target.name} chunks ` +
-      `(${chunks.length} scanned); refusing to present unknown bundled code as clean`,
+      `no bundled provenance could be extracted from ${silent.length} of ${chunks.length} ` +
+      `${target.name} chunks; refusing to present unknown bundled code as clean`,
+    );
+  }
+  if (silent.length) {
+    console.warn(
+      `dependency-sbom: partial coverage: ${silent.length} ${target.name} chunks have no package provenance. ` +
+      "Only first-party dependencies are declared; lockfile coverage does not verify embedded code.",
     );
   }
   return { target, chunks: chunks.length, viaComments, viaMaps, silent, found };
@@ -189,8 +212,8 @@ const bom = {
         value:
           "Chunks without extractable provenance are not inventoried and are " +
           "not counted as clean; the dependency-security recipe fails if a " +
-          "target yields no provenance and declares dependencies outside " +
-          "@mermaid-js/*.",
+          "chunk lacks extractable provenance while the target declares " +
+          "dependencies outside @mermaid-js/*.",
       },
     ],
   },

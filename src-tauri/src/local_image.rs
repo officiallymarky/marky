@@ -56,12 +56,15 @@ fn read_image(path: &Path) -> io::Result<(Vec<u8>, &'static str)> {
         return Err(refused("not a regular file"));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
-        return Err(refused("image is too large"));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "image exceeds 64 MiB"));
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_IMAGE_BYTES)
+        .take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != metadata.len() {
+        return Err(io::Error::other("image size changed during read"));
+    }
     Ok((bytes, mime))
 }
 
@@ -90,10 +93,11 @@ pub fn respond(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         }
         Err(error) => {
             let mut response = Response::new(Vec::new());
-            *response.status_mut() = if error.kind() == io::ErrorKind::NotFound {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::FORBIDDEN
+            *response.status_mut() = match error.kind() {
+                io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             response
         }
@@ -197,6 +201,17 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn oversized_image_reports_the_size_limit_not_a_permissions_failure() {
+        let directory = temporary_directory();
+        let path = directory.join("large.png");
+        fs::File::create(&path).unwrap().set_len(super::MAX_IMAGE_BYTES + 1).unwrap();
+        let response = get(&path);
+        fs::remove_dir_all(directory).unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(response.body().is_empty());
     }
 
     /// A relative path would resolve against the app's working directory.

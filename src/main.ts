@@ -127,12 +127,12 @@ type TextSelectionSnapshot = {
 type HistorySnapshot =
   | { kind: "raw"; content: string; selection: TextSelectionSnapshot }
   | {
-      kind: "rich";
-      state: EditorState;
-      front: string | null;
-      bom: string;
-      frontSelection?: TextSelectionSnapshot;
-    };
+    kind: "rich";
+    state: EditorState;
+    front: string | null;
+    bom: string;
+    frontSelection?: TextSelectionSnapshot;
+  };
 const editHistory = new DocumentHistory<HistorySnapshot>();
 // Source matching the hidden rich state; unchanged switches need no reparse.
 let richSource: string | null = null;
@@ -160,9 +160,7 @@ function syncLiveContent() {
   if (!documentReady) return;
   const content = rawMode
     ? rawEditor.value
-    : handle
-      ? combineFrontmatter(documentBom, frontContent, handle.getMarkdown())
-      : documentSession.state.content;
+    : combineFrontmatter(documentBom, frontContent, richEditor().getMarkdown());
   if (content !== documentSession.state.content) {
     documentSession.state.update(content);
     refreshChrome();
@@ -235,13 +233,18 @@ function textSelection(editor: HTMLTextAreaElement): TextSelectionSnapshot {
   };
 }
 
+function richEditor(): EditorHandle {
+  if (!handle) throw new Error("The rich editor is unavailable. Reopen the document to retry.");
+  return handle;
+}
+
 function historySnapshot(): HistorySnapshot {
   if (rawMode) {
     return { kind: "raw", content: rawEditor.value, selection: textSelection(rawEditor) };
   }
   return {
     kind: "rich",
-    state: handle!.snapshot(),
+    state: richEditor().snapshot(),
     front: frontContent,
     bom: documentBom,
     ...(document.activeElement === frontEditor
@@ -314,23 +317,33 @@ async function replaceDocument(
   return transitions.run(() => rebuildDocument(doc, recovered));
 }
 
-/**
- * Rebuilds the editor for `doc`; `transitions` guarantees it runs alone. A
- * failure must not leave the editor inert and silent: the document is already
- * in the session, so editing state is restored (saving and recovery keep
- * working on the loaded content) and the error is reported.
- */
+/** A failed transition must reject, especially when a close depends on it. */
 async function rebuildDocument(
   doc: OpenedDocument,
   recovered?: RecoverySnapshot,
 ): Promise<void> {
+  const previous = documentSession;
   documentReady = false;
   try {
     await buildDocument(doc, recovered);
   } catch (error) {
-    documentReady = true;
-    refreshChrome();
-    await showError("Could not open the document", error);
+    if (documentSession !== previous && !documentReady) {
+      // The old editor is gone. Keep the exact incoming source accessible,
+      // never a stale textarea or a half-initialized rich editor.
+      rawMode = true;
+      rawEditor.value = doc.content;
+      rawEditor.hidden = false;
+      editorRoot.hidden = frontWrap.hidden = true;
+      statusRaw.classList.add("active");
+      statusRaw.setAttribute("aria-pressed", "true");
+      if (recovered) documentSession.state.restore(doc.content);
+      documentReady = true;
+      refreshChrome();
+      rawEditor.focus();
+      throw new Error(`Rich editor failed. Showing the source instead. ${String(error)}`, { cause: error });
+    }
+    documentReady = rawMode || handle !== null;
+    throw error;
   }
 }
 
@@ -485,20 +498,22 @@ async function doFrontMatter() {
   editHistory.record(before, historySnapshot());
   historyBoundary();
   documentSession.state.update(
-    combineFrontmatter(documentBom, frontContent, handle?.getMarkdown() ?? ""),
+    combineFrontmatter(documentBom, frontContent, richEditor().getMarkdown()),
   );
   refreshChrome();
 }
 
 async function showError(title: string, error: unknown): Promise<void> {
   console.error(title, error);
+  const detail = error instanceof Error ? error.message : String(error);
   try {
-    await message(error instanceof Error ? error.message : String(error), {
+    await message(detail, {
       title,
       kind: "error",
     });
   } catch (dialogError) {
     console.error("Could not display error dialog", dialogError);
+    window.alert(`${title}: ${detail}\nCould not display the native dialog: ${String(dialogError)}`);
   }
 }
 
@@ -583,7 +598,8 @@ async function doSave(saveAs = false): Promise<boolean> {
 }
 
 function setRawMode(on: boolean) {
-  if (!documentReady || !handle || on === rawMode) return;
+  if (!documentReady || on === rawMode) return;
+  if (!handle) throw new Error("The rich editor is unavailable. Save your work and reopen the document.");
   syncLiveContent();
   historyBoundary();
   modeRevision++;
@@ -600,6 +616,13 @@ function setRawMode(on: boolean) {
     rawEditor.hidden = false;
     rawEditor.focus();
   } else {
+    let spelling: boolean;
+    try {
+      spelling = readSpellEnabled();
+    } catch (error) {
+      void showError("Could not read spell-check preference. Using the default.", error);
+      spelling = true;
+    }
     const split = splitFrontmatter(rawEditor.value);
     if (rawEditor.value !== richSource) handle.restore(split.body);
     frontContent = split.front;
@@ -608,7 +631,7 @@ function setRawMode(on: boolean) {
     rawEditor.hidden = true;
     editorRoot.hidden = false;
     updateFrontPanel();
-    handle.spelling.setEnabled(readSpellEnabled());
+    handle.spelling.setEnabled(spelling);
     handle.focus();
     documentSession.state.update(
       combineFrontmatter(documentBom, frontContent, handle.getMarkdown()),
@@ -640,7 +663,7 @@ function applyTheme(theme: ThemeDefinition) {
   currentTheme = theme;
   document.documentElement.classList.toggle("dark", theme.dark);
   document.documentElement.dataset.theme = theme.id;
-  localStorage.setItem("theme", theme.id);
+  savePreference("theme", theme.id);
   document.dispatchEvent(new CustomEvent(THEME_CHANGED_EVENT));
   const styles = getComputedStyle(document.documentElement);
   const color = (name: string) =>
@@ -671,28 +694,38 @@ function toggleSpellCheck() {
   handle?.spelling.setEnabled(on && !rawMode);
 }
 
-// Persisted theme wins; first run follows the OS preference and locks it in.
-applyTheme(
-  resolveTheme(
-    localStorage.getItem("theme"),
-    window.matchMedia("(prefers-color-scheme: dark)").matches,
-  ),
-);
+function savePreference(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (error) {
+    void showError(`Could not save ${key} preference`, error);
+  }
+}
 
-// Persisted writing font wins; unknown or missing values keep the defaults.
-applyFont(resolveFont(localStorage.getItem("font")));
-applyFontSize(resolveFontSize(localStorage.getItem("font-size")));
+function loadPreference<T>(key: string, resolve: (stored: string | null) => T): T {
+  try {
+    return resolve(localStorage.getItem(key));
+  } catch (error) {
+    void showError(`Could not load ${key}. Using the default.`, error);
+    return resolve(null);
+  }
+}
+
+const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+applyTheme(loadPreference("theme", (stored) => resolveTheme(stored, prefersDark)));
+applyFont(loadPreference("font", resolveFont));
+applyFontSize(loadPreference("font-size", resolveFontSize));
 
 /** Writing-font family for the rich editor surface (`data-font`). */
 function applyFont(id: FontId) {
   document.documentElement.dataset.font = id;
-  localStorage.setItem("font", id);
+  savePreference("font", id);
 }
 
 /** Writing-font size for the rich editor surface (`data-font-size`). */
 function applyFontSize(id: FontSizeId) {
   document.documentElement.dataset.fontSize = id;
-  localStorage.setItem("font-size", id);
+  savePreference("font-size", id);
 }
 
 /**
@@ -772,7 +805,7 @@ window.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "F7") {
-    toggleSpellCheck();
+    void menuAction("spell").catch((error) => showError("Spell check failed", error));
     return;
   }
   if (event.key === "F8") {
@@ -787,19 +820,19 @@ window.addEventListener("keydown", (event) => {
   switch (event.key.toLowerCase()) {
     case "s":
       event.preventDefault();
-      void (event.shiftKey ? doSave(true) : doSave());
+      void doSave(event.shiftKey).catch((error) => showError("Save failed", error));
       break;
     case "o":
       event.preventDefault();
-      void doOpen();
+      void doOpen().catch((error) => showError("Open failed", error));
       break;
     case "n":
       event.preventDefault();
-      void doNew();
+      void doNew().catch((error) => showError("New document failed", error));
       break;
     case "m":
       event.preventDefault();
-      void doFrontMatter();
+      void doFrontMatter().catch((error) => showError("Front Matter", error));
       break;
     case "f":
       event.preventDefault();
@@ -811,14 +844,20 @@ window.addEventListener("keydown", (event) => {
       break;
     case "/":
       event.preventDefault();
-      void setRawMode(!rawMode);
+      toggleRawMode();
       break;
   }
 });
 
-statusRaw.addEventListener("click", () => {
-  void setRawMode(!rawMode);
-});
+function toggleRawMode() {
+  try {
+    setRawMode(!rawMode);
+  } catch (error) {
+    void showError("Could not switch editing mode", error);
+  }
+}
+
+statusRaw.addEventListener("click", toggleRawMode);
 
 for (const editor of [rawEditor, frontEditor]) {
   let before: HistorySnapshot | null = null;
@@ -840,7 +879,12 @@ for (const editor of [rawEditor, frontEditor]) {
     if (documentReady) before = historySnapshot();
   });
   editor.addEventListener("input", (event) => {
-    if (!documentReady || !handle) return;
+    if (!documentReady) return;
+    if (!handle && rawMode) {
+      documentSession.state.update(rawEditor.value);
+      refreshChrome();
+      return;
+    }
     const prior = before ?? historySnapshot();
     before = null;
     // execCommand replacements emit input without beforeinput on Chromium.
@@ -863,7 +907,7 @@ for (const editor of [rawEditor, frontEditor]) {
         ? value.endsWith("\n") ? value : `${value}\n`
         : null;
       documentSession.state.update(
-        combineFrontmatter(documentBom, frontContent, handle.getMarkdown()),
+        combineFrontmatter(documentBom, frontContent, richEditor().getMarkdown()),
       );
       autoGrow(frontEditor);
     }
@@ -898,8 +942,8 @@ function setEditingEnabled(enabled: boolean) {
 async function destroyWindowSafely(): Promise<void> {
   if (closing) return;
   closing = true;
-  setEditingEnabled(false);
   try {
+    setEditingEnabled(false);
     await recovery.discard(documentSession.recoveryId);
     await appWindow.destroy();
   } catch (error) {
@@ -938,18 +982,19 @@ const closeRequest = createCloseRequestHandler({
   showError,
 });
 
-appWindow.onCloseRequested(async (event) => {
-  if (!initialized) {
-    event.preventDefault();
-    return;
+await appWindow.onCloseRequested(async (event) => {
+  event.preventDefault();
+  if (!initialized || closing || !documentReady) return;
+  try {
+    syncLiveContent();
+    if (documentSession.state.dirty) await closeRequest(event);
+    else await destroyWindowSafely();
+  } catch (error) {
+    await showError("Could not close safely", error);
   }
-  syncLiveContent();
-  if (!documentSession.state.dirty) {
-    event.preventDefault();
-    await destroyWindowSafely();
-    return;
-  }
-  await closeRequest(event);
+}).catch(async (error: unknown) => {
+  await showError("Could not protect unsaved changes on close", error);
+  throw error;
 });
 
 /**
@@ -961,10 +1006,10 @@ appWindow.onCloseRequested(async (event) => {
 const acknowledgedExternalChanges = new Map<string, string>();
 const pendingExternalChanges = new Set<string>();
 
-appWindow.onFocusChanged(async ({ payload: focused }) => {
+await appWindow.onFocusChanged(async ({ payload: focused }) => {
   // Raw mode edits the source textarea, which the rich-editor buffers below
   // cannot adopt; its saves are still checked by the save guard.
-  if (!initialized || !focused || rawMode) return;
+  if (!initialized || !documentReady || !focused || rawMode || closing) return;
   const session = documentSession;
   const editor = handle;
   const observedModeRevision = modeRevision;
@@ -976,18 +1021,12 @@ appWindow.onFocusChanged(async ({ payload: focused }) => {
     documentSession === session &&
     session.path === path &&
     handle === editor;
-  const status = await checkDocument(path).catch((error: unknown) => {
-    void showError("Could not check the file", error);
-    return null;
-  });
-  if (!status || status.status !== "changed" || !isCurrent()) return;
-  // In-flight checks suppress duplicate prompts without acknowledging failures.
-  if (
-    pendingExternalChanges.has(path) ||
-    acknowledgedExternalChanges.get(path) === status.token
-  ) return;
+  if (pendingExternalChanges.has(path)) return;
   pendingExternalChanges.add(path);
   try {
+    const status = await checkDocument(path);
+    if (status.status !== "changed" || !isCurrent()) return;
+    if (acknowledgedExternalChanges.get(path) === status.token) return;
     const outcome = await handleExternalChange({
       isCurrent,
       revision: () => session.state.revision + (editor?.revision ?? 0),
@@ -996,7 +1035,7 @@ appWindow.onFocusChanged(async ({ payload: focused }) => {
         session.state.dirty ||
         (editor !== null &&
           combineFrontmatter(documentBom, frontContent, editor.getMarkdown()) !==
-            session.state.content),
+          session.state.content),
       load: () => loadDocument(path),
       replace: replaceDocument,
       confirmReload: () =>
@@ -1015,18 +1054,21 @@ appWindow.onFocusChanged(async ({ payload: focused }) => {
     if (outcome !== "not-handled") {
       acknowledgedExternalChanges.set(path, status.token);
     }
+  } catch (error) {
+    await showError("Could not check the file", error);
   } finally {
     pendingExternalChanges.delete(path);
   }
-});
+}).catch((error: unknown) => showError("Could not monitor file changes", error));
 
 /** Focuses the editor, then runs an insert action from the native menu. */
 function insertFromMenu(
   run: (insert: NonNullable<EditorHandle["insert"]>) => void,
 ): void {
-  if (!handle || rawMode) return;
-  handle.focus();
-  run(handle.insert);
+  if (rawMode) throw new Error("Switch out of raw mode before using Insert.");
+  const editor = richEditor();
+  editor.focus();
+  run(editor.insert);
 }
 
 async function menuAction(action: string): Promise<void> {
@@ -1042,19 +1084,17 @@ async function menuAction(action: string): Promise<void> {
         showError("Could not clear recent files", error),
       );
     case "save":
-      return void doSave();
+      return void await doSave();
     case "save-as":
-      return void doSave(true);
+      return void await doSave(true);
     case "front-matter":
       return doFrontMatter();
     case "find":
       return searchPanel.open(false);
     case "insert-table": {
+      if (rawMode) throw new Error("Switch out of raw mode before inserting a table.");
       const dims = await openTableDialog();
-      if (dims && handle && !rawMode) {
-        handle.focus();
-        handle.insert.table(dims.rows, dims.cols);
-      }
+      if (dims) insertFromMenu((insert) => insert.table(dims.rows, dims.cols));
       return;
     }
     case "insert-hr":
@@ -1089,7 +1129,9 @@ async function menuAction(action: string): Promise<void> {
     case "copy":
     case "paste":
     case "select-all":
-      document.execCommand(action === "select-all" ? "selectAll" : action);
+      if (!document.execCommand(action === "select-all" ? "selectAll" : action)) {
+        throw new Error(`The editor refused ${action}. Try the keyboard shortcut or context menu.`);
+      }
       return;
   }
   const alert = menuOption(action, "insert-alert-", ALERT_KINDS);
@@ -1099,7 +1141,8 @@ async function menuAction(action: string): Promise<void> {
   const size = menuOption(action, "font-size-", FONT_SIZES);
   if (size) return applyFontSize(size.id);
   const family = menuOption(action, "font-", FONT_FAMILIES);
-  if (family) applyFont(family.id);
+  if (family) return applyFont(family.id);
+  throw new Error(`Unknown menu command: ${action}`);
 }
 
 await listen<string>("menu-action", ({ payload }) => {
@@ -1108,7 +1151,7 @@ await listen<string>("menu-action", ({ payload }) => {
   void menuAction(payload).catch((error: unknown) =>
     showError("Could not run that command", error),
   );
-});
+}).catch((error: unknown) => showError("Could not connect the application menu", error));
 
 const restored = await runRecoveryPrompt({
   list: () =>
@@ -1133,18 +1176,33 @@ if (!restored) {
     await showError("Open failed", error);
   }
 }
-await replaceDocument(
-  restored ?? startupDoc ?? { path: null, name: "Untitled", content: "" },
-  restored,
-);
+try {
+  await replaceDocument(
+    restored ?? startupDoc ?? { path: null, name: "Untitled", content: "" },
+    restored,
+  );
+} catch (error) {
+  await showError("Open failed", error);
+  if (!documentReady) {
+    await replaceDocument({ path: null, name: "Untitled", content: "" })
+      .catch((failure) => showError("New document failed", failure));
+  }
+}
 initialized = true;
 
 // Bounded reconciliation also captures edits before Milkdown's callback fires.
 let recoveryEditorRevision = -1;
+let recoveryErrorReported = false;
 window.setInterval(() => {
-  if (!documentReady) return;
-  const revision = handle?.revision ?? 0;
-  if (rawMode || revision !== recoveryEditorRevision) syncLiveContent();
-  recoveryEditorRevision = revision;
-  recovery.schedule(recoverySnapshot(), documentSession.state.dirty);
+  if (!documentReady || closing) return;
+  try {
+    const revision = handle?.revision ?? 0;
+    if (rawMode || revision !== recoveryEditorRevision) syncLiveContent();
+    recoveryEditorRevision = revision;
+    recovery.schedule(recoverySnapshot(), documentSession.state.dirty);
+    recoveryErrorReported = false;
+  } catch (error) {
+    if (!recoveryErrorReported) void showError("Recovery backup failed", error);
+    recoveryErrorReported = true;
+  }
 }, 2000);

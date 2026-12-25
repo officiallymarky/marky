@@ -104,6 +104,17 @@ test("insertBlockInsideTr keeps the caret inside an alert at a block boundary", 
   );
 });
 
+test("insertBlockTr rejects a node the transaction did not insert", () => {
+  const doc = schema.node("doc", null, [para("abc")]);
+  const state = stateWith(doc, 2);
+  const brokenTr = { replaceSelectionWith: () => brokenTr, doc };
+  const brokenState = Object.create(state, { tr: { value: brokenTr } });
+  assert.throws(
+    () => insertBlockTr(brokenState, schema.nodes.hr.create()),
+    /missing from the document/,
+  );
+});
+
 test("insertBlockInsideTr parks the caret in the alert body mid-text too", () => {
   const doc = schema.node("doc", null, [para("abc")]);
   const state = stateWith(doc, 3);

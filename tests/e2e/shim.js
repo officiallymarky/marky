@@ -20,6 +20,7 @@
     answers: [],
     failures: new Map(),
     startup: null,
+    open: null,
     recovery: [],
     check: { status: "unchanged", token: "1" },
     window: { destroyed: 0, closed: 0, titles: [] },
@@ -46,9 +47,17 @@
     return labels(args).cancel;
   };
 
-  const handlers = {
+  const handlers = new Map(Object.entries({
     startup_document: () => state.startup,
-    list_recovery: () => ({ snapshots: state.recovery, errors: [] }),
+    list_recovery: () => ({
+      snapshots: state.recovery.map(({ id, path, name, updatedAt }) => ({
+        id,
+        path,
+        name,
+        updatedAt,
+      })),
+      errors: [],
+    }),
     read_recovery: ({ id }) => {
       const found = state.recovery.find((entry) => entry.id === id);
       if (!found) throw `harness: no recovery snapshot ${id}`;
@@ -82,10 +91,14 @@
     },
     set_menu_palette: () => null,
     adopt_document: ({ path }) => {
+      if (!state.files.has(path)) throw `harness: cannot adopt unknown path ${path}`;
       state.adopted.push(path);
       return null;
     },
-    check_document: () => ({ status: state.check.status, token: state.check.token }),
+    check_document: ({ path }) => {
+      if (!state.files.has(path)) throw `harness: cannot check unknown path ${path}`;
+      return { status: state.check.status, token: state.check.token };
+    },
     load_document: ({ path }) => {
       if (!state.files.has(path)) {
         throw `Could not open ${fileName(path)}: No such file or directory (os error 2)`;
@@ -112,10 +125,6 @@
       state.dialogs.push({ command: "message", ...args });
       return answerDialog(args);
     },
-    "plugin:dialog|ask": (args) => {
-      state.dialogs.push({ command: "ask", ...args });
-      return answerDialog(args);
-    },
     "plugin:event|listen": ({ event, handler }) => {
       listeners.push({ event, handler });
       return handler;
@@ -137,14 +146,24 @@
       state.window.closed += 1;
       return null;
     },
-  };
+  }));
 
   const emit = (event, payload) => {
     for (const entry of [...listeners]) {
       if (entry.event !== event) continue;
       const registered = callbacks.get(entry.handler);
-      if (registered) registered.callback({ event, id: entry.handler, payload });
+      if (!registered) {
+        throw new Error(`harness: listener callback ${entry.handler} for ${event} is not registered`);
+      }
+      registered.callback({ event, id: entry.handler, payload });
     }
+  };
+
+  // Mirrors the event internals the Tauri JS API calls before unlistening.
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(_event, eventId) {
+      callbacks.delete(eventId);
+    },
   };
 
   window.__TAURI_INTERNALS__ = {
@@ -170,8 +189,10 @@
         state.failures.set(command, failures - 1);
         throw `harness: ${command} was told to fail`;
       }
-      const handler = handlers[command];
-      if (!handler) return null;
+      const handler = handlers.get(command);
+      if (!handler) {
+        throw new Error(`harness: no Tauri command double for ${command}`);
+      }
       return handler(args ?? {});
     },
   };
@@ -228,7 +249,10 @@
       state.dialogs.length = 0;
       state.problems.length = 0;
       state.answers.length = 0;
+      state.failures.clear();
       state.conflict = null;
+      state.open = null;
+      state.check = { status: "unchanged", token: "1" };
     },
   };
 })();

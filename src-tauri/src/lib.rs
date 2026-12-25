@@ -61,32 +61,31 @@ pub enum ConflictKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     length: u64,
-    modified: Option<SystemTime>,
+    modified: SystemTime,
     #[cfg(unix)]
     inode: u64,
 }
 
 impl FileIdentity {
     fn read(path: &Path) -> io::Result<Self> {
-        Ok(Self::from_metadata(&fs::metadata(path)?))
+        Self::from_metadata(&fs::metadata(path)?)
     }
 
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        Self {
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
             length: metadata.len(),
-            modified: metadata.modified().ok(),
+            modified: metadata.modified()?,
             #[cfg(unix)]
             inode: metadata.ino(),
-        }
+        })
     }
 
     /// Stable string form, used by the frontend to de-duplicate prompts.
     fn token(&self) -> String {
-        let modified = self
-            .modified
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default();
+        let modified = match self.modified.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
         #[cfg(unix)]
         let inode = self.inode;
         #[cfg(not(unix))]
@@ -114,26 +113,27 @@ impl DocumentIdentities {
         Ok(())
     }
 
-    /// Promotes the version a read staged, if any. A read whose result the
-    /// frontend discarded (newer edits, another document) never becomes a save
-    /// baseline, so the next save still reports the outside edit.
-    fn adopt(&self, path: &str) {
-        let staged = self.pending.lock().ok().and_then(|mut pending| pending.remove(path));
-        if let (Some(identity), Ok(mut entries)) = (staged, self.entries.lock()) {
-            entries.insert(path.to_string(), identity);
-        }
+    /// Promotes exactly one staged read. A missing stage is not a valid baseline.
+    fn adopt(&self, path: &str) -> io::Result<()> {
+        let identity = self.pending.lock()
+            .map_err(|_| io::Error::other("pending file identities unavailable"))?
+            .remove(path)
+            .ok_or_else(|| io::Error::other("no pending version for this document"))?;
+        self.remember(path, identity)
+    }
+
+    fn entries(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, FileIdentity>>> {
+        self.entries.lock().map_err(|_| io::Error::other("save baselines unavailable"))
     }
 
     /// Records the identity of the bytes this window last stored at `path`.
-    fn remember(&self, path: &str, identity: FileIdentity) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(path.to_string(), identity);
-        }
+    fn remember(&self, path: &str, identity: FileIdentity) -> io::Result<()> {
+        self.entries()?.insert(path.to_string(), identity);
+        Ok(())
     }
 
-    fn expected(&self, path: &str) -> Option<FileIdentity> {
-        let entries = self.entries.lock().ok()?;
-        entries.get(path).cloned()
+    fn expected(&self, path: &str) -> io::Result<Option<FileIdentity>> {
+        Ok(self.entries()?.get(path).cloned())
     }
 }
 
@@ -147,21 +147,18 @@ struct KnownPaths {
 }
 
 impl KnownPaths {
-    /// Registers a path the app chose. A poisoned lock drops the registration
-    /// rather than panicking: the worst case is a refused command, never a
-    /// wrong file.
-    fn add(&self, path: &str) {
-        if let Ok(mut paths) = self.paths.lock() {
-            paths.insert(path.to_string());
-        }
+    fn add(&self, path: &str) -> Result<(), String> {
+        self.paths.lock().map_err(|_| "Document path registry unavailable")?
+            .insert(path.to_string());
+        Ok(())
     }
 
     /// Whether `path` came from the app itself.
-    fn allows(&self, path: &str) -> bool {
+    fn allows(&self, path: &str) -> Result<bool, String> {
         self.paths
             .lock()
             .map(|paths| paths.contains(path))
-            .unwrap_or(false)
+            .map_err(|_| "Document path registry unavailable".to_string())
     }
 }
 
@@ -179,14 +176,14 @@ fn file_name_of(path: &str) -> String {
     std::path::Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("Untitled")
+        .unwrap_or(path)
         .to_string()
 }
 
 /// Refuses a path the app never chose. `action` names the command so the
 /// message reads naturally ("Could not open notes.md: ...").
 pub(crate) fn require_known(known: &KnownPaths, action: &str, path: &str) -> Result<(), String> {
-    if known.allows(path) {
+    if known.allows(path)? {
         Ok(())
     } else {
         Err(format!(
@@ -199,10 +196,11 @@ pub(crate) fn require_known(known: &KnownPaths, action: &str, path: &str) -> Res
 /// Registers the path a recent-file menu id names, so the file commands accept
 /// a path the app itself stored. The id comes from the app's own menu, not the
 /// renderer, so this is not a way for a webview to name an arbitrary file.
-fn register_menu_path(known: &KnownPaths, action: &str) {
+fn register_menu_path(known: &KnownPaths, action: &str) -> Result<(), String> {
     if let Some(path) = action.strip_prefix("recent:") {
-        known.add(path);
+        known.add(path)?;
     }
+    Ok(())
 }
 
 /// The chosen location as a string. A location that is not a local file, or a
@@ -248,7 +246,7 @@ fn read_tracked_document_with(
         if !metadata.file_type().is_file() {
             return Err(not_regular());
         }
-        let identity = FileIdentity::from_metadata(&metadata);
+        let identity = FileIdentity::from_metadata(&metadata)?;
         if identity.length > MAX_DOCUMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -259,7 +257,7 @@ fn read_tracked_document_with(
             ));
         }
         let content = read_content(&mut file)?;
-        let after = FileIdentity::from_metadata(&file.metadata()?);
+        let after = FileIdentity::from_metadata(&file.metadata()?)?;
         if identity != after || content.len() as u64 != identity.length {
             return Err(io::Error::other(
                 "File changed while being read; open it again",
@@ -279,36 +277,31 @@ fn read_tracked_document_with(
     })
 }
 
-fn detect_conflict(expected: &FileIdentity, path: &Path) -> Option<ConflictKind> {
+fn detect_conflict(expected: &FileIdentity, path: &Path) -> io::Result<Option<ConflictKind>> {
     match FileIdentity::read(path) {
-        Ok(current) if current == *expected => None,
-        Ok(_) => Some(ConflictKind::Changed),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(ConflictKind::Removed),
-        // An unreadable file cannot be verified; refuse to overwrite it.
-        Err(_) => Some(ConflictKind::Changed),
+        Ok(current) => Ok((current != *expected).then_some(ConflictKind::Changed)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(ConflictKind::Removed)),
+        Err(error) => Err(error),
     }
-}
-
-/// The conflict that should stop a save from overwriting another program's
-/// version of the file, if any.
-fn save_conflict(identities: &DocumentIdentities, path: &str, force: bool) -> Option<ConflictKind> {
-    if force {
-        return None;
-    }
-    let expected = identities.expected(path)?;
-    detect_conflict(&expected, Path::new(path))
 }
 
 /// Holds an exclusive advisory lock on the document that is about to be checked
 /// and written, so two instances cannot both pass the conflict check and then
 /// overwrite each other's save. The destination file itself is locked: aliases
 /// and symlinks resolve to the same inode, so no lock files are left beside the
-/// user's documents. A file that is absent (a first save) or that cannot be
-/// locked has no version to protect, and the save proceeds without a lock.
-fn lock_destination(path: &Path) -> Option<File> {
-    let file = OpenOptions::new().read(true).open(path).ok()?;
-    file.lock().ok()?;
-    Some(file)
+/// user's documents. Only a missing destination has no version to protect.
+fn lock_destination(path: &Path) -> io::Result<Option<File>> {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(_) => {}
+    }
+    let file = File::open(path)?;
+    file.lock().map_err(|e| io::Error::new(e.kind(), format!("cannot lock document: {e}")))?;
+    Ok(Some(file))
 }
 
 /// Writes `content` unless the file changed on disk since it was read, in
@@ -321,36 +314,40 @@ fn save_to_path(
 ) -> io::Result<Option<ConflictKind>> {
     // Held until this save finishes, so the check and the write cannot
     // interleave with another instance saving the same document.
-    let _guard = lock_destination(Path::new(path));
-    if let Some(conflict) = save_conflict(identities, path, force) {
-        return Ok(Some(conflict));
+    let _guard = lock_destination(Path::new(path))?;
+    if let Some(expected) = identities.expected(path)?.filter(|_| !force) {
+        if let Some(conflict) = detect_conflict(&expected, Path::new(path))? {
+            return Ok(Some(conflict));
+        }
     }
     match atomic_write(Path::new(path), content) {
         Ok(identity) => {
-            identities.remember(path, identity);
+            identities.remember(path, identity)?;
             Ok(None)
         }
         // The file already holds the new content: keep the baseline in step
         // with it, so retrying does not report a conflict with our own write.
         Err(WriteFailure::Committed(error, identity)) => {
-            identities.remember(path, identity);
+            identities.remember(path, identity).map_err(|record| {
+                io::Error::new(error.kind(), format!("{error}; {record}"))
+            })?;
             Err(error)
         }
         Err(WriteFailure::Uncommitted(error)) => Err(error),
     }
 }
 
-fn document_status(identities: &DocumentIdentities, path: &str) -> DocumentStatus {
-    let expected = match identities.expected(path) {
+fn document_status(identities: &DocumentIdentities, path: &str) -> io::Result<DocumentStatus> {
+    let expected = match identities.expected(path)? {
         Some(expected) => expected,
         None => {
-            return DocumentStatus {
+            return Ok(DocumentStatus {
                 status: "untracked",
                 token: String::new(),
-            }
+            });
         }
     };
-    match FileIdentity::read(Path::new(path)) {
+    Ok(match FileIdentity::read(Path::new(path)) {
         Ok(current) if current == expected => DocumentStatus {
             status: "unchanged",
             token: current.token(),
@@ -363,11 +360,8 @@ fn document_status(identities: &DocumentIdentities, path: &str) -> DocumentStatu
             status: "removed",
             token: "removed".to_string(),
         },
-        Err(_) => DocumentStatus {
-            status: "changed",
-            token: "unreadable".to_string(),
-        },
-    }
+        Err(error) => return Err(error),
+    })
 }
 
 fn startup_document_from_argument(
@@ -388,11 +382,13 @@ async fn startup_document(
 ) -> Result<Option<Document>, String> {
     let identities = state.inner().clone();
     let known = known.inner().clone();
-    let argument = std::env::args().nth(1);
+    let argument = std::env::args_os().nth(1)
+        .map(|path| path.into_string().map_err(|_| "Startup path is not valid UTF-8"))
+        .transpose()?;
     off_main_thread("Startup document", move || {
         // The command line chose this path; later commands may name it.
         if let Some(path) = argument.as_deref() {
-            known.add(path);
+            known.add(path)?;
         }
         startup_document_from_argument(&identities, argument.as_deref())
     })
@@ -418,7 +414,7 @@ async fn open_document(
             Some(file) => {
                 let path = chosen_path(file)?;
                 // The dialog chose this path; later commands may name it.
-                known.add(&path);
+                known.add(&path)?;
                 read_tracked_document(&identities, &path).map(Some)
             }
             None => Ok(None),
@@ -451,8 +447,7 @@ fn adopt_document(
     path: String,
 ) -> Result<(), String> {
     require_known(&known, "open", &path)?;
-    state.adopt(&path);
-    Ok(())
+    state.adopt(&path).map_err(|e| format!("Could not adopt document: {e}"))
 }
 
 /// Reports whether the file still matches the version the app read. This runs
@@ -465,7 +460,9 @@ async fn check_document(
 ) -> Result<DocumentStatus, String> {
     require_known(&known, "check", &path)?;
     let identities = state.inner().clone();
-    off_main_thread("Document check", move || Ok(document_status(&identities, &path))).await
+    off_main_thread("Document check", move || {
+        document_status(&identities, &path).map_err(|e| format!("Could not check {}: {e}", file_name_of(&path)))
+    }).await
 }
 
 #[cfg(unix)]
@@ -479,9 +476,9 @@ fn read_extended_attributes(path: &Path) -> io::Result<Vec<(std::ffi::OsString, 
         ) {
             continue;
         }
-        if let Some(value) = xattr::get_deref(path, &name)? {
-            attributes.push((name, value));
-        }
+        let value = xattr::get_deref(path, &name)?
+            .ok_or_else(|| io::Error::other("extended attributes changed during save"))?;
+        attributes.push((name, value));
     }
     Ok(attributes)
 }
@@ -539,7 +536,7 @@ impl WriteFailure {
 fn write_in_place(path: &Path, content: &str) -> Result<FileIdentity, WriteFailure> {
     let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
     file.write_all(content.as_bytes())?;
-    let identity = FileIdentity::from_metadata(&file.metadata()?);
+    let identity = FileIdentity::from_metadata(&file.metadata()?)?;
     match file.sync_all() {
         Ok(()) => Ok(identity),
         Err(error) => Err(WriteFailure::Committed(error, identity)),
@@ -614,6 +611,9 @@ fn atomic_write_with(
         Err(error) => return Err(WriteFailure::Uncommitted(error)),
     };
 
+    if metadata.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file").into());
+    }
     if metadata
         .as_ref()
         .is_some_and(|metadata| metadata.permissions().readonly())
@@ -636,11 +636,9 @@ fn atomic_write_with(
         Some(_) => match read_attributes(&write_path) {
             Ok(attributes) => Some(attributes),
             // A filesystem that cannot store extended attributes has none to
-            // preserve, so the replacement stays atomic. Any other failure may
-            // hide metadata this write cannot copy, so the file is rewritten in
-            // place instead of being replaced.
+            // preserve. Other failures must not turn replacement into truncation.
             Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
-            Err(_) => return write_in_place(&write_path, content),
+            Err(error) => return Err(error.into()),
         },
         None => None,
     };
@@ -651,7 +649,7 @@ fn atomic_write_with(
             std::process::id(),
             NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed)
         );
-        let temp_path = parent.join(temp_name);
+        let temp_path = parent.join(&temp_name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
 
@@ -666,92 +664,42 @@ fn atomic_write_with(
             options.mode(mode);
         }
 
-        let mut file = match options.open(&temp_path) {
+        let file = match options.open(&temp_path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            // The directory refuses a new entry, but the file itself may still
-            // be writable: fall back rather than fail a save that can work.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                return write_in_place(&write_path, content);
-            }
             Err(error) => return Err(WriteFailure::Uncommitted(error)),
         };
 
-        #[cfg(unix)]
-        if let Some(existing_metadata) = &metadata {
-            let temporary_metadata = match file.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    drop(file);
-                    let _ = fs::remove_file(&temp_path);
-                    return Err(WriteFailure::Uncommitted(error));
-                }
-            };
-            if existing_metadata.uid() != temporary_metadata.uid()
-                || existing_metadata.gid() != temporary_metadata.gid()
-            {
-                drop(file);
-                let _ = fs::remove_file(&temp_path);
-                return write_in_place(&write_path, content);
-            }
-        }
-
-        if let Err(error) = file.write_all(content.as_bytes()) {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            return Err(WriteFailure::Uncommitted(error));
-        }
-
-        if let Some(attributes) = &attributes {
-            match write_extended_attributes(&temp_path, attributes) {
-                Ok(()) => {}
-                // The replacement cannot store them either: the atomic write
-                // matters more than a copy the filesystem cannot keep.
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
-                Err(_) => {
-                    drop(file);
-                    let _ = fs::remove_file(&temp_path);
-                    return write_in_place(&write_path, content);
+        // Close the descriptor before rename or cleanup, including on Windows.
+        let prepare = |mut file: File| -> io::Result<FileIdentity> {
+            #[cfg(unix)]
+            if let Some(existing) = &metadata {
+                let temporary = file.metadata()?;
+                if existing.uid() != temporary.uid() || existing.gid() != temporary.gid() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "atomic replacement would change file ownership; use Save As",
+                    ));
                 }
             }
-        }
-
-        if let Some(metadata) = &metadata {
-            match file.set_permissions(metadata.permissions()) {
-                Ok(()) => {}
-                // A filesystem that cannot store modes has none to preserve.
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
-                Err(_) => {
-                    drop(file);
-                    let _ = fs::remove_file(&temp_path);
-                    return write_in_place(&write_path, content);
-                }
+            file.write_all(content.as_bytes())?;
+            if let Some(attributes) = &attributes {
+                write_extended_attributes(&temp_path, attributes)?;
             }
-        }
-        if let Err(error) = file.sync_all() {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            return Err(WriteFailure::Uncommitted(error));
-        }
-        let identity = match file.metadata() {
-            Ok(metadata) => FileIdentity::from_metadata(&metadata),
-            Err(error) => {
-                drop(file);
-                let _ = fs::remove_file(&temp_path);
-                return Err(WriteFailure::Uncommitted(error));
+            if let Some(metadata) = &metadata {
+                file.set_permissions(metadata.permissions())?;
             }
+            file.sync_all()?;
+            FileIdentity::from_metadata(&file.metadata()?)
         };
-        drop(file);
-
-        if let Err(error) = fs::rename(&temp_path, &write_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(WriteFailure::Uncommitted(error));
-        }
+        let identity = prepare(file)
+            .and_then(|identity| fs::rename(&temp_path, &write_path).map(|()| identity))
+            .map_err(|error| match fs::remove_file(&temp_path) {
+                Ok(()) => error,
+                Err(cleanup) => io::Error::new(error.kind(), format!(
+                    "{error}; could not remove {temp_name}: {cleanup}"
+                )),
+            })?;
         // The replacement is already committed: only its durability is in
         // doubt, so the caller still records the identity it reports here.
         if let Err(error) = sync_directory(parent) {
@@ -796,7 +744,7 @@ async fn save_document(
             .transpose()?;
             // The save dialog chose this path; later saves may name it directly.
             if let Some(path) = &picked {
-                known.add(path);
+                known.add(path)?;
             }
             picked
         }
@@ -972,10 +920,11 @@ pub fn run() {
         ])
         .on_menu_event(|app, event| {
             let action = event.id().as_ref();
-            if let Some(known) = app.try_state::<KnownPaths>() {
-                register_menu_path(&known, action);
+            let sent = register_menu_path(&app.state::<KnownPaths>(), action)
+                .and_then(|()| app.emit("menu-action", action).map_err(|error| error.to_string()));
+            if let Err(error) = sent {
+                app.dialog().message(format!("Could not deliver menu command: {error}")).show(|_| {});
             }
-            let _ = app.emit("menu-action", action);
         })
         .setup(|app| {
             let recovery_root = app
@@ -1124,7 +1073,12 @@ pub fn run() {
                 .build()?;
             app.set_menu(menu)?;
             let window = app.get_webview_window("main").ok_or("main window is missing")?;
-            window_state::install(&window, app.path().app_data_dir()?.join("window-state.json"))?;
+            let state_path = app.path().app_data_dir()?.join("window-state.json");
+            if let Err(error) = window_state::install(&window, state_path) {
+                app.dialog()
+                    .message(format!("Window position and size could not be restored or saved: {error}"))
+                    .show(|_| {});
+            }
             window.show()?;
             Ok(())
         })
@@ -1168,22 +1122,22 @@ mod tests {
 
     /// Stands in for the frontend adopting the version it just put in a buffer.
     fn track(identities: &DocumentIdentities, path: &str) {
-        identities.remember(path, FileIdentity::read(std::path::Path::new(path)).unwrap());
+        identities.remember(path, FileIdentity::read(std::path::Path::new(path)).unwrap()).unwrap();
     }
 
     /// A webview bug must not be able to name a file the app never chose.
     #[test]
     fn known_paths_accepts_only_registered_paths() {
         let known = KnownPaths::default();
-        assert!(!known.allows("/notes/notes.md"));
-        known.add("/notes/notes.md");
-        assert!(known.allows("/notes/notes.md"));
+        assert!(!known.allows("/notes/notes.md").unwrap());
+        known.add("/notes/notes.md").unwrap();
+        assert!(known.allows("/notes/notes.md").unwrap());
 
         // A refused command must not widen the registry.
         let refused = require_known(&known, "open", "/etc/passwd").unwrap_err();
         assert!(refused.contains("passwd"), "message was {refused:?}");
         assert!(refused.contains("did not open or save this file"));
-        assert!(!known.allows("/etc/passwd"));
+        assert!(!known.allows("/etc/passwd").unwrap());
 
         // The command names the verb, so a save refusal reads as a save.
         let refused_save = require_known(&known, "save", "/etc/shadow").unwrap_err();
@@ -1191,7 +1145,7 @@ mod tests {
             refused_save.starts_with("Could not save shadow:"),
             "message was {refused_save:?}"
         );
-        assert!(!known.allows("/etc/shadow"));
+        assert!(!known.allows("/etc/shadow").unwrap());
 
         assert!(require_known(&known, "open", "/notes/notes.md").is_ok());
     }
@@ -1200,15 +1154,15 @@ mod tests {
     #[test]
     fn only_recent_menu_actions_register_a_path() {
         let known = KnownPaths::default();
-        register_menu_path(&known, "recent:/notes/notes.md");
-        assert!(known.allows("/notes/notes.md"));
+        register_menu_path(&known, "recent:/notes/notes.md").unwrap();
+        assert!(known.allows("/notes/notes.md").unwrap());
         // A path smuggled into another action id is not registered.
-        register_menu_path(&known, "open:/etc/passwd");
-        assert!(!known.allows("/etc/passwd"));
-        assert!(!known.allows("open:/etc/passwd"));
+        register_menu_path(&known, "open:/etc/passwd").unwrap();
+        assert!(!known.allows("/etc/passwd").unwrap());
+        assert!(!known.allows("open:/etc/passwd").unwrap());
         // The recent submenu's own items register nothing.
-        register_menu_path(&known, "recent-clear");
-        assert!(!known.allows("recent-clear"));
+        register_menu_path(&known, "recent-clear").unwrap();
+        assert!(!known.allows("recent-clear").unwrap());
     }
 
     #[test]
@@ -1284,7 +1238,7 @@ mod tests {
         symlink("target.md", &link).unwrap();
 
         let result = atomic_write(&link, "new content");
-        let contents = fs::read_to_string(&target).ok();
+        let contents = fs::read_to_string(&target).unwrap();
         let link_is_symlink = fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
@@ -1292,7 +1246,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
 
         result.unwrap();
-        assert_eq!(contents.as_deref(), Some("new content"));
+        assert_eq!(contents, "new content");
         assert!(link_is_symlink);
     }
 
@@ -1405,12 +1359,10 @@ mod tests {
         assert_ne!(new_inode, old_inode, "the file must be replaced, not truncated");
     }
 
-    /// A filesystem that cannot store an attribute has none to preserve, so the
-    /// replacement still happens. A bogus namespace reaches that arm with the
-    /// real writer: `setxattr` answers EOPNOTSUPP for it.
+    /// A known attribute must not be silently lost on replacement.
     #[cfg(unix)]
     #[test]
-    fn atomic_write_replaces_the_file_when_an_attribute_cannot_be_stored() {
+    fn atomic_write_refuses_to_drop_an_attribute() {
         use std::os::unix::fs::MetadataExt;
 
         let directory = temporary_directory();
@@ -1428,16 +1380,15 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
-        result.unwrap();
-        assert_eq!(contents, "new content");
-        assert_ne!(new_inode, old_inode, "the file must be replaced, not truncated");
+        assert!(result.is_err());
+        assert_eq!(contents, "old content");
+        assert_eq!(new_inode, old_inode);
     }
 
-    /// A refusal that is not "unsupported" may hide metadata the copy cannot
-    /// carry, so the file keeps its inode. Linux answers EPERM for `trusted.*`.
+    /// Linux refuses trusted attributes for unprivileged writers.
     #[cfg(target_os = "linux")]
     #[test]
-    fn atomic_write_stays_in_place_when_an_attribute_is_denied() {
+    fn atomic_write_refuses_a_denied_attribute() {
         use std::os::unix::fs::MetadataExt;
 
         let directory = temporary_directory();
@@ -1452,18 +1403,18 @@ mod tests {
             )])
         });
         let new_inode = fs::metadata(&path).unwrap().ino();
+        let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
-        result.unwrap();
+        assert!(result.is_err());
+        assert_eq!(contents, "old content");
         assert_eq!(new_inode, old_inode);
     }
 
-    /// A file the user can write inside a directory they cannot: the save must
-    /// still succeed, which it can only do by writing in place. The directory's
-    /// write bit is what blocks the temp file, so this needs a non-root run.
+    /// A failed temp-file creation must not trigger a truncating write.
     #[cfg(unix)]
     #[test]
-    fn a_writable_file_in_a_read_only_directory_is_saved_in_place() {
+    fn a_read_only_directory_prevents_replacement() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let directory = temporary_directory();
@@ -1473,10 +1424,8 @@ mod tests {
         let old_inode = fs::metadata(&path).unwrap().ino();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
 
-        // Root can create entries in a write-protected directory, so the
-        // in-place fallback this test targets would never be reached.
+        // Privileged users can create entries even here.
         if fs::File::create(directory.join("write-probe")).is_ok() {
-            let _ = fs::remove_file(directory.join("write-probe"));
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
             fs::remove_dir_all(directory).unwrap();
             return;
@@ -1494,17 +1443,16 @@ mod tests {
             .collect();
         fs::remove_dir_all(directory).unwrap();
 
-        result.unwrap();
-        assert_eq!(contents, "new content");
-        assert_eq!(new_inode, old_inode, "the file is written in place");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(contents, "old content");
+        assert_eq!(new_inode, old_inode);
         assert_eq!(entries.len(), 1, "no temp file may be left behind: {entries:?}");
     }
 
-    /// Any other read failure may hide metadata the write cannot copy, so the
-    /// file keeps its inode: an in-place write preserves what it cannot read.
+    /// Unknown metadata must not be discarded or trigger truncation.
     #[cfg(unix)]
     #[test]
-    fn atomic_write_stays_in_place_when_attributes_cannot_be_read() {
+    fn atomic_write_refuses_unreadable_attributes() {
         use std::os::unix::fs::MetadataExt;
 
         let directory = temporary_directory();
@@ -1516,9 +1464,11 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         });
         let new_inode = fs::metadata(&path).unwrap().ino();
+        let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
-        result.unwrap();
+        assert_eq!(result.unwrap_err().into_io().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(contents, "old content");
         assert_eq!(new_inode, old_inode);
     }
 
@@ -1601,9 +1551,9 @@ mod tests {
         let result = startup_document_from_argument(&identities, Some(&argument));
         // A read alone must not become the baseline: only the frontend
         // adopting the version it put in the buffer does that.
-        assert_eq!(document_status(&identities, &argument).status, "untracked");
-        identities.adopt(&argument);
-        assert_eq!(document_status(&identities, &argument).status, "unchanged");
+        assert_eq!(document_status(&identities, &argument).unwrap().status, "untracked");
+        identities.adopt(&argument).unwrap();
+        assert_eq!(document_status(&identities, &argument).unwrap().status, "unchanged");
         fs::write(&path, "external edit").unwrap();
         assert_eq!(
             save_to_path(&identities, &argument, "my edit", false).unwrap(),
@@ -1657,7 +1607,7 @@ mod tests {
         let argument = path.to_string_lossy().into_owned();
         let identities = DocumentIdentities::default();
         let result = startup_document_from_argument(&identities, Some(&argument));
-        assert!(identities.expected(&argument).is_none());
+        assert!(identities.expected(&argument).unwrap().is_none());
         fs::remove_dir_all(directory).unwrap();
 
         let error = match result {
@@ -1687,8 +1637,8 @@ mod tests {
             Ok(content)
         })
         .unwrap();
-        identities.adopt(&key);
-        let status = document_status(&identities, &key).status;
+        identities.adopt(&key).unwrap();
+        let status = document_status(&identities, &key).unwrap().status;
         let save = save_to_path(&identities, &key, "my edit", false).unwrap();
         let disk = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1707,22 +1657,22 @@ mod tests {
         let identities = DocumentIdentities::default();
         let key = path.to_string_lossy().into_owned();
         read_tracked_document(&identities, &key).unwrap();
-        identities.adopt(&key);
-        let baseline = identities.expected(&key).unwrap();
+        identities.adopt(&key).unwrap();
+        let baseline = identities.expected(&key).unwrap().unwrap();
 
         let result = read_tracked_document_with(&identities, &key, |file| {
             let mut content = String::new();
             file.read_to_string(&mut content)?;
             fs::write(&path, "modified")?;
             // Same-sized writes must also be detected, without timing sleeps.
-            let modified = baseline.modified.unwrap() + std::time::Duration::from_secs(1);
+            let modified = baseline.modified + std::time::Duration::from_secs(1);
             fs::OpenOptions::new()
                 .write(true)
                 .open(&path)?
                 .set_modified(modified)?;
             Ok(content)
         });
-        let expected = identities.expected(&key);
+        let expected = identities.expected(&key).unwrap();
         let save = save_to_path(&identities, &key, "my edit", false).unwrap();
         let disk = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1750,7 +1700,7 @@ mod tests {
             Ok(content)
         })
         .unwrap();
-        identities.adopt(&key);
+        identities.adopt(&key).unwrap();
         let save = save_to_path(&identities, &key, "my edit", false).unwrap();
         let exists = path.exists();
         fs::remove_dir_all(directory).unwrap();
@@ -1831,12 +1781,12 @@ mod tests {
 
         let result = save_to_path(&identities, &key, "recreated", false);
         let forced = save_to_path(&identities, &key, "recreated", true);
-        let contents = fs::read_to_string(&path).ok();
+        let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(result.unwrap(), Some(ConflictKind::Removed));
         assert_eq!(forced.unwrap(), None);
-        assert_eq!(contents.as_deref(), Some("recreated"));
+        assert_eq!(contents, "recreated");
     }
 
     #[test]
@@ -1847,11 +1797,11 @@ mod tests {
         let key = path.to_string_lossy().into_owned();
 
         let result = save_to_path(&identities, &key, "hello", false);
-        let contents = fs::read_to_string(&path).ok();
+        let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(result.unwrap(), None);
-        assert_eq!(contents.as_deref(), Some("hello"));
+        assert_eq!(contents, "hello");
     }
 
     #[test]
@@ -1862,13 +1812,13 @@ mod tests {
         let identities = DocumentIdentities::default();
         let key = path.to_string_lossy().into_owned();
 
-        let untracked = document_status(&identities, &key).status;
+        let untracked = document_status(&identities, &key).unwrap().status;
         track(&identities, &key);
-        let unchanged = document_status(&identities, &key).status;
+        let unchanged = document_status(&identities, &key).unwrap().status;
         fs::write(&path, "second, longer").unwrap();
-        let changed = document_status(&identities, &key).status;
+        let changed = document_status(&identities, &key).unwrap().status;
         fs::remove_file(&path).unwrap();
-        let removed = document_status(&identities, &key).status;
+        let removed = document_status(&identities, &key).unwrap().status;
         fs::remove_dir_all(directory).unwrap();
 
         assert_eq!(untracked, "untracked");
@@ -1886,17 +1836,17 @@ mod tests {
         let key = path.to_string_lossy().into_owned();
 
         read_tracked_document(&identities, &key).unwrap();
-        assert_eq!(document_status(&identities, &key).status, "untracked");
+        assert_eq!(document_status(&identities, &key).unwrap().status, "untracked");
         // Adopting a path nobody read must not invent a baseline.
-        identities.adopt(&directory.join("other.md").to_string_lossy());
-        assert_eq!(document_status(&identities, &key).status, "untracked");
+        assert!(identities.adopt(&directory.join("other.md").to_string_lossy()).is_err());
+        assert_eq!(document_status(&identities, &key).unwrap().status, "untracked");
 
-        identities.adopt(&key);
-        assert_eq!(document_status(&identities, &key).status, "unchanged");
+        identities.adopt(&key).unwrap();
+        assert_eq!(document_status(&identities, &key).unwrap().status, "unchanged");
         // The staged version is consumed, not left to be adopted twice.
         fs::write(&path, "outside edit").unwrap();
-        identities.adopt(&key);
-        assert_eq!(document_status(&identities, &key).status, "changed");
+        assert!(identities.adopt(&key).is_err());
+        assert_eq!(document_status(&identities, &key).unwrap().status, "changed");
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1913,7 +1863,7 @@ mod tests {
         // The baseline a save records must describe the file it just wrote,
         // not whatever a later stat of the pathname happens to find.
         save_to_path(&identities, &key, "third content", false).unwrap();
-        let baseline = identities.expected(&key).unwrap();
+        let baseline = identities.expected(&key).unwrap().unwrap();
         let saved = FileIdentity::read(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
@@ -1941,7 +1891,7 @@ mod tests {
         fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
 
         let contents = fs::read_to_string(&path).unwrap();
-        let baseline = identities.expected(&key);
+        let baseline = identities.expected(&key).unwrap();
         let saved = FileIdentity::read(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
@@ -1961,9 +1911,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_identity_lookup_cannot_authorize_a_save() {
+        let directory = temporary_directory();
+        let path = directory.join("notes.md");
+        fs::write(&path, "outside edit").unwrap();
+        let identities = DocumentIdentities::default();
+        let entries = identities.entries.clone();
+        let failed = std::thread::spawn(move || {
+            let _held = entries.lock().unwrap();
+            panic!("interrupted baseline update");
+        });
+        assert!(failed.join().is_err());
+        let key = path.to_str().unwrap();
+        assert!(document_status(&identities, key).is_err());
+        let result = save_to_path(&identities, key, "my edit", false);
+        assert!(result.unwrap_err().to_string().contains("baselines"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "outside edit");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn invalid_destination_is_not_an_absent_file_or_a_conflict() {
+        let directory = temporary_directory();
+        let path = directory.join("notes.md");
+        fs::write(&path, "unchanged").unwrap();
+        let invalid = path.join("child.md");
+        let key = invalid.to_str().unwrap();
+        let identities = DocumentIdentities::default();
+        identities.remember(key, FileIdentity::read(&path).unwrap()).unwrap();
+        assert!(lock_destination(&invalid).is_err());
+        assert!(document_status(&identities, key).is_err());
+        assert!(save_to_path(&identities, key, "edit", false).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn an_absent_document_has_no_lock_to_take() {
         let directory = temporary_directory();
-        let lock = lock_destination(&directory.join("absent.md"));
+        let lock = lock_destination(&directory.join("absent.md")).unwrap();
         fs::remove_dir_all(directory).unwrap();
 
         assert!(lock.is_none(), "a first save has no version to protect");
@@ -1976,7 +1961,7 @@ mod tests {
         let path = directory.join("notes.md");
         fs::write(&path, "content").unwrap();
 
-        let held = lock_destination(&path).expect("an existing file can be locked");
+        let held = lock_destination(&path).unwrap().expect("an existing file can be locked");
         let second = fs::OpenOptions::new().read(true).open(&path).unwrap();
         let refused = second.try_lock().is_err();
         drop(held);
@@ -1997,7 +1982,7 @@ mod tests {
         let key = path.to_string_lossy().into_owned();
         track(&identities, &key);
 
-        let held = lock_destination(&path).expect("the destination can be locked");
+        let held = lock_destination(&path).unwrap().expect("the destination can be locked");
         let (start, started) = std::sync::mpsc::channel();
         let (done, finished) = std::sync::mpsc::channel();
         let saving = std::thread::spawn(move || {

@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitFor(what, check, timeout = READY_TIMEOUT_MS) {
   const deadline = Date.now() + timeout;
-  for (;;) {
+  for (; ;) {
     const value = await check();
     if (value) return value;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
@@ -37,17 +37,40 @@ function connect(wsUrl) {
   const pending = new Map();
   const logs = [];
   let nextId = 1;
+  let opened = false;
+  let closedError = null;
+  const failPending = (error) => {
+    for (const entry of pending.values()) entry.reject(error);
+    pending.clear();
+  };
   const ready = new Promise((resolve, reject) => {
-    socket.addEventListener("open", () => resolve());
-    socket.addEventListener("error", (event) => reject(new Error(String(event.message ?? event))));
+    socket.addEventListener("open", () => {
+      opened = true;
+      resolve();
+    });
+    socket.addEventListener("error", (event) => {
+      const error = new Error(String(event.message ?? event));
+      failPending(error);
+      if (!opened) reject(error);
+    });
+    socket.addEventListener("close", () => {
+      const error = new Error("devtools connection closed");
+      closedError = error;
+      failPending(error);
+      if (!opened) reject(error);
+    });
   });
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (message.id) {
       const entry = pending.get(message.id);
+      if (!entry) {
+        logs.push(`protocol: response ${message.id} has no pending request`);
+        return;
+      }
       pending.delete(message.id);
-      if (message.error) entry?.reject(new Error(JSON.stringify(message.error)));
-      else entry?.resolve(message.result);
+      if (message.error) entry.reject(new Error(JSON.stringify(message.error)));
+      else entry.resolve(message.result);
       return;
     }
     if (message.method === "Runtime.consoleAPICalled") {
@@ -69,9 +92,14 @@ function connect(wsUrl) {
     logs,
     ready,
     send(method, params = {}) {
+      if (closedError) return Promise.reject(closedError);
+      if (socket.readyState !== WebSocket.OPEN) {
+        return Promise.reject(new Error(`cannot send ${method}: devtools connection is not open`));
+      }
       const id = nextId++;
+      const response = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
       socket.send(JSON.stringify({ id, method, params }));
-      return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+      return response;
     },
     async evaluate(expression) {
       const result = await this.send("Runtime.evaluate", {
@@ -94,7 +122,7 @@ async function waitForProcess(child, name, check) {
   let output = "";
   let launchError;
   for (const stream of [child.stdout, child.stderr]) {
-    stream.on("data", (chunk) => {
+    stream?.on("data", (chunk) => {
       output = (output + chunk).slice(-16_384);
     });
   }
@@ -119,9 +147,24 @@ async function startVite() {
   server = spawn(process.execPath, [cli, "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let lastProbeFailure = null;
   await waitForProcess(server, "the dev server", async () => {
-    const response = await fetch(PAGE, { signal: AbortSignal.timeout(1_000) }).catch(() => null);
-    return response?.ok;
+    try {
+      const response = await fetch(PAGE, { signal: AbortSignal.timeout(1_000) });
+      if (!response.ok) throw new Error(`${PAGE} returned HTTP ${response.status}`);
+      return true;
+    } catch (error) {
+      const transient =
+        error.name === "TimeoutError" ||
+        error.cause?.code === "ECONNREFUSED" ||
+        error.cause?.code === "ECONNRESET";
+      if (!transient) throw error;
+      lastProbeFailure = error;
+      return false;
+    }
+  }).catch((error) => {
+    const probe = lastProbeFailure ? `\nlast readiness probe: ${lastProbeFailure.message}` : "";
+    throw new Error(`${error.message}${probe}`, { cause: error });
   });
 }
 
@@ -153,19 +196,36 @@ async function startChrome() {
 }
 
 async function stop(child) {
-  if (!child?.pid) return;
+  if (!child) return;
+  if (!child.pid) {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    return;
+  }
   if (child.exitCode === null && child.signalCode === null) {
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    child.kill("SIGTERM");
-    const force = setTimeout(() => child.kill("SIGKILL"), 2_000);
+    let timer;
+    const exited = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${child.spawnfile ?? "child process"} did not exit after SIGTERM and SIGKILL`));
+      }, 5_000);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    const force = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }, 2_000);
     try {
+      child.kill("SIGTERM");
       await exited;
     } finally {
       clearTimeout(force);
+      clearTimeout(timer);
     }
   }
-  child.stdout.destroy();
-  child.stderr.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 async function openTarget(port) {
@@ -174,11 +234,26 @@ async function openTarget(port) {
   });
   if (!response.ok) throw new Error(`could not open a page target: ${response.status}`);
   const target = await response.json();
+  if (typeof target.webSocketDebuggerUrl !== "string" || target.webSocketDebuggerUrl === "") {
+    throw new Error("the browser returned a page target without a WebSocket debugger URL");
+  }
   return target.webSocketDebuggerUrl;
 }
 
 const report = (outcome) => {
+  if (!Array.isArray(outcome.scenarios) || !Array.isArray(outcome.problems)) {
+    throw new Error("the harness returned an outcome without scenarios and problems arrays");
+  }
+  if (outcome.scenarios.length === 0) {
+    throw new Error("the harness reported no scenarios");
+  }
   for (const scenario of outcome.scenarios) {
+    if (!Array.isArray(scenario.checks) || (scenario.ok && !scenario.checks.length)) {
+      throw new Error(`the scenario ${JSON.stringify(scenario.name)} reported no checks`);
+    }
+    if (scenario.ok && (scenario.error || scenario.checks.some((check) => check.ok !== true))) {
+      throw new Error(`the scenario ${JSON.stringify(scenario.name)} claimed success despite failed checks`);
+    }
     console.log(`${scenario.ok ? "✔" : "✖"} ${scenario.name}`);
     if (scenario.error) console.log(`    threw: ${scenario.error}`);
     for (const check of scenario.checks) {
@@ -190,8 +265,18 @@ const report = (outcome) => {
   console.log(
     `\n${outcome.scenarios.length - failed}/${outcome.scenarios.length} scenarios passed`,
   );
-  for (const problem of outcome.problems ?? []) console.log(`    page problem: ${problem}`);
-  return failed === 0 && (outcome.problems ?? []).length === 0;
+  for (const problem of outcome.problems) console.log(`    page problem: ${problem}`);
+  return failed === 0 && outcome.problems.length === 0;
+};
+
+const pageDiagnostic = async (client, expression, label) => {
+  if (!client) return null;
+  try {
+    return await client.evaluate(expression);
+  } catch (error) {
+    console.error(`could not read ${label}: ${error.message}`);
+    return null;
+  }
 };
 
 let server;
@@ -221,16 +306,29 @@ try {
   console.error(`e2e failed: ${error.message}`);
   // The page records its own failure and the errors it saw, so a timeout is
   // never the only clue.
-  const failure = await client?.evaluate("window.markyHarness?.failure ?? null").catch(() => null);
+  const failure = await pageDiagnostic(client, "window.markyHarness?.failure ?? null", "the page failure");
   if (failure) console.error(`page failure:\n${failure}`);
-  const problems = await client
-    ?.evaluate("JSON.stringify(window.markyHarness?.state?.problems ?? [])")
-    .catch(() => null);
+  const problems = await pageDiagnostic(
+    client,
+    "JSON.stringify(window.markyHarness?.state?.problems ?? [])",
+    "page problems",
+  );
   if (problems && problems !== "[]") console.error(`page problems: ${problems}`);
   for (const log of client?.logs?.slice(-40) ?? []) console.error(`    ${log}`);
   process.exitCode = 1;
 } finally {
   client?.close();
-  await Promise.all([stop(chrome), stop(server)]);
-  if (profile) await rm(profile, { recursive: true, force: true }).catch(() => {});
+  const stopped = await Promise.allSettled([stop(chrome), stop(server)]);
+  for (const result of stopped) {
+    if (result.status === "rejected") {
+      console.error(`e2e cleanup failed: ${result.reason?.message ?? String(result.reason)}`);
+      process.exitCode = 1;
+    }
+  }
+  if (profile) {
+    await rm(profile, { recursive: true, force: true }).catch((error) => {
+      console.error(`could not remove the browser profile ${profile}: ${error.message}`);
+      process.exitCode = 1;
+    });
+  }
 }

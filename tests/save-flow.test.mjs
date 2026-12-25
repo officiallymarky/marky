@@ -83,6 +83,24 @@ test("overlapping saves finish in order and use the path selected by an earlier 
   assert.equal(current.state.dirty, true);
 });
 
+test("a malformed successful save outcome is rejected instead of reusing the old name", async () => {
+  for (const outcome of [
+    { path: "b.md" },
+    { path: "b.md", name: null },
+    { path: "b.md", name: "" },
+    { path: "", name: "b.md" },
+    { path: "b.md", name: "b.md", conflict: "unknown" },
+  ]) {
+    const current = document("a.md", "original");
+    current.state.update("edit");
+    const save = createSaveHandler(() => current, async () => outcome);
+    await assert.rejects(save(), /Save returned/);
+    assert.equal(current.path, "a.md");
+    assert.equal(current.name, "a.md");
+    assert.equal(current.state.dirty, true);
+  }
+});
+
 test("a failed save leaves edits dirty and does not prevent the next save", async () => {
   const current = document("a.md", "original");
   current.state.update("edit");

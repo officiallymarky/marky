@@ -22,7 +22,9 @@ try {
   results.id = "results";
   results.hidden = true;
 
-  const markup = await (await fetch("/index.html")).text();
+  const page = await fetch("/index.html");
+  if (!page.ok) throw new Error(`could not load /index.html: HTTP ${page.status}`);
+  const markup = await page.text();
   const parsed = new DOMParser().parseFromString(markup, "text/html");
   // The real page's script tag would load main.ts twice: once here, once below.
   for (const script of parsed.body.querySelectorAll("script")) script.remove();

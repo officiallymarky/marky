@@ -10,11 +10,14 @@ test("resolveTheme prefers a stored theme id over the OS preference", () => {
   assert.equal(resolveTheme("nord", false).id, "nord");
 });
 
-test("resolveTheme falls back to the OS preference for absent or unknown values", () => {
+test("resolveTheme falls back to the OS preference only when no theme is stored", () => {
   assert.equal(resolveTheme(null, true).id, "dark");
   assert.equal(resolveTheme(null, false).id, "light");
-  assert.equal(resolveTheme("neon", true).id, "dark");
-  assert.equal(resolveTheme("", false).id, "light");
+});
+
+test("resolveTheme rejects stored values that name no theme", () => {
+  assert.throws(() => resolveTheme("neon", true), /Unknown theme: neon/);
+  assert.throws(() => resolveTheme("", false), /Unknown theme:/);
 });
 
 test("nextTheme cycles through every theme and wraps around", () => {

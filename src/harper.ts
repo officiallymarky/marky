@@ -277,54 +277,33 @@ const ENABLED_KEY = "spell.enabled";
 const WORDS_KEY = "spell.words";
 const IGNORED_KEY = "spell.ignored";
 
-/** Spell check is on unless the user turned it off. */
+/** Spell check is on unless the user turned it off; storage failures propagate. */
 export function readSpellEnabled(): boolean {
-  try {
-    return localStorage.getItem(ENABLED_KEY) !== "0";
-  } catch (error) {
-    console.error("Could not read the spell-check setting", error);
-    return true;
-  }
+  const stored = localStorage.getItem(ENABLED_KEY);
+  if (stored === null) return true;
+  if (stored === "1") return true;
+  if (stored === "0") return false;
+  throw new Error(`Unknown spell-check setting: ${stored}`);
 }
 
 export function writeSpellEnabled(on: boolean): void {
-  try {
-    localStorage.setItem(ENABLED_KEY, on ? "1" : "0");
-  } catch (error) {
-    console.error("Could not save the spell-check setting", error);
-  }
+  localStorage.setItem(ENABLED_KEY, on ? "1" : "0");
 }
 
 function readStoredWords(): string[] {
-  const stored = readStored(WORDS_KEY);
-  if (!stored) return [];
+  const stored = localStorage.getItem(WORDS_KEY);
+  if (stored === null || stored === "") return [];
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(stored);
-    return Array.isArray(parsed)
-      ? parsed.filter((word): word is string => typeof word === "string")
-      : [];
+    parsed = JSON.parse(stored);
   } catch (error) {
-    console.error("Could not read the spell-check dictionary", error);
-    return [];
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error("The stored spell-check dictionary is unreadable", { cause: error });
   }
-}
-
-/** Reads one stored value; null when it is absent or storage is unavailable. */
-function readStored(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch (error) {
-    console.error(`Could not read ${key}`, error);
-    return null;
+  if (!Array.isArray(parsed) || !parsed.every((word): word is string => typeof word === "string")) {
+    throw new Error("The stored spell-check dictionary is not a list of words");
   }
-}
-
-function store(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch (error) {
-    console.error(`Could not save ${key}`, error);
-  }
+  return parsed;
 }
 
 /** A lint whose Harper object is kept so it can be ignored later. */
@@ -364,7 +343,12 @@ export function withDeadline<T>(
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      onStall();
+      try {
+        onStall();
+      } catch (error) {
+        reject(error);
+        return;
+      }
       reject(new Error("The spell checker stopped responding"));
     }, deadline);
     work.then(
@@ -424,7 +408,14 @@ export function createSpellCheck(
 
   const failures = createFailureReporter(report);
 
-  let enabled = readSpellEnabled();
+  let enabled: boolean;
+  try {
+    enabled = readSpellEnabled();
+  } catch (error) {
+    // The preference cannot be read, so keep the default behavior but report it.
+    report(error);
+    enabled = true;
+  }
   let disposed = false;
   let timer: number | undefined;
   let inFlight = false;
@@ -567,13 +558,18 @@ export function createSpellCheck(
   }
 
   async function ignoreLint(lint: DocLint): Promise<void> {
-    const active = linter;
-    const entry = retained?.objects[lint.rawIndex];
-    if (!active || !retained || !entry) return;
     popover.hide();
     try {
+      const active = linter;
+      const entry = retained?.objects[lint.rawIndex];
+      if (!active || !retained || !entry) {
+        throw new Error("The spell checker is no longer available for this suggestion");
+      }
       await withWorkerDeadline(active.ignoreLints(retained.source, [entry]));
-      store(IGNORED_KEY, await withWorkerDeadline(active.exportIgnoredLints()));
+      localStorage.setItem(
+        IGNORED_KEY,
+        await withWorkerDeadline(active.exportIgnoredLints()),
+      );
       requestRun(0);
     } catch (error) {
       report(error);
@@ -581,12 +577,12 @@ export function createSpellCheck(
   }
 
   async function addWord(lint: DocLint): Promise<void> {
-    const active = linter;
-    if (!active) return;
     popover.hide();
     try {
+      const active = linter;
+      if (!active) throw new Error("The spell checker is not running");
       await withWorkerDeadline(active.importWords([lint.problem]));
-      store(
+      localStorage.setItem(
         WORDS_KEY,
         JSON.stringify(await withWorkerDeadline(active.exportWords())),
       );
@@ -602,7 +598,7 @@ export function createSpellCheck(
    */
   function shutdownLinter(target: Linter): void {
     void target.dispose().catch((error: unknown) => {
-      console.error("Could not shut down the spell checker", error);
+      report(error);
     });
   }
 
@@ -639,8 +635,10 @@ export function createSpellCheck(
         await active.setup();
         const words = readStoredWords();
         if (words.length) await active.importWords(words);
-        const ignored = readStored(IGNORED_KEY);
-        if (ignored) await active.importIgnoredLints(ignored);
+        const ignored = localStorage.getItem(IGNORED_KEY);
+        if (ignored !== null && ignored !== "") {
+          await active.importIgnoredLints(ignored);
+        }
         return active;
       })();
       linterPromise = attempt;

@@ -82,6 +82,15 @@ test("restores prose around code without touching the code", () => {
   );
 });
 
+test("a literal NUL in prose cannot impersonate a masked code region", () => {
+  const markdown = "\u0000\\[!NOTE]\n\n```\n\\[!NOTE]\n```\n\n\\[^1]\n";
+  assert.equal(
+    restoreMarkdownMarkers(markdown),
+    "\u0000[!NOTE]\n\n```\n\\[!NOTE]\n```\n\n[^1]\n",
+  );
+  assert.equal(restoreMarkdownMarkers("\0\0`code`\0"), "\0\0`code`\0");
+});
+
 test("a document without code is transformed end to end", () => {
   const markdown = "\\[!CAUTION]\n\nfirst \\[^1]\n\n[^1]: <br />\n";
   assert.equal(

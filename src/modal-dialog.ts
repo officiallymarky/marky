@@ -35,16 +35,22 @@ export function createModal<T, E>(
   let dom: ModalDom<T, E> | null = null;
   let request: Promise<T | null> | null = null;
   let resolveRequest: ((value: T | null) => void) | null = null;
+  let rejectRequest: ((reason: unknown) => void) | null = null;
   let restoreFocus: (() => void) | null = null;
 
   return (prepare) => {
     // A repeat trigger while the dialog is open must not call showModal twice.
     // A pending request whose dialog is closed or detached without the close
-    // handler running (e.g. a page restore) must heal instead of wedging.
+    // handler running (e.g. a page restore) must settle instead of wedging.
     if (request && dom?.dialog.open && dom.dialog.isConnected) return request;
-    const { promise, resolve } = Promise.withResolvers<T | null>();
-    request = promise;
-    resolveRequest = resolve;
+    if (resolveRequest) {
+      const abandoned = resolveRequest;
+      request = null;
+      resolveRequest = null;
+      rejectRequest = null;
+      restoreFocus = null;
+      abandoned(null);
+    }
 
     if (!dom || !dom.dialog.isConnected) {
       dom = build();
@@ -59,23 +65,54 @@ export function createModal<T, E>(
         .querySelector<HTMLButtonElement>("button[value=cancel]")!
         .addEventListener("click", () => dialog.close("cancel"));
       dialog.addEventListener("close", () => {
-        const value = dialog.returnValue === "insert" ? readValue() : null;
+        // An old detached dialog closing late must not settle the new request.
+        if (dom?.dialog !== dialog || dialog.open) return;
         const restore = restoreFocus;
-        const settled = resolveRequest;
-        restoreFocus = null;
+        const resolve = resolveRequest;
+        const reject = rejectRequest;
+        request = null;
         resolveRequest = null;
-        restore?.();
-        settled?.(value);
+        rejectRequest = null;
+        restoreFocus = null;
+        if (!resolve) return;
+        try {
+          const value = dialog.returnValue === "insert" ? readValue() : null;
+          resolve(value);
+        } catch (error) {
+          reject?.(error);
+        } finally {
+          restore?.();
+        }
       });
     }
 
-    prepare?.(dom.elements);
-    // Escape preserves returnValue, so clear any earlier submission.
-    const previousFocus = document.activeElement;
-    restoreFocus = () => (previousFocus as HTMLElement | null)?.focus();
-    dom.dialog.returnValue = "";
-    dom.dialog.showModal();
-    dom.onOpen?.();
-    return promise;
+    const active = dom;
+    const pending = Promise.withResolvers<T | null>();
+    request = pending.promise;
+    resolveRequest = pending.resolve;
+    rejectRequest = pending.reject;
+    try {
+      prepare?.(active.elements);
+      // Escape preserves returnValue, so clear any earlier submission.
+      const previousFocus = document.activeElement;
+      restoreFocus = () => (previousFocus as HTMLElement | null)?.focus();
+      active.dialog.returnValue = "";
+      active.dialog.showModal();
+      active.onOpen?.();
+    } catch (error) {
+      if (request === pending.promise) {
+        request = null;
+        resolveRequest = null;
+        rejectRequest = null;
+        restoreFocus = null;
+      }
+      pending.reject(error);
+      if (active.dialog.open) active.dialog.close("cancel");
+      if (dom === active) {
+        active.dialog.remove();
+        dom = null;
+      }
+    }
+    return pending.promise;
   };
 }

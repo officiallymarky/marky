@@ -7,10 +7,12 @@ import {
   buildLintInput,
   createFailureReporter,
   mapLints,
+  readSpellEnabled,
   severityOf,
   spellPlugin,
   spellPluginKey,
   withDeadline,
+  writeSpellEnabled,
 } from "../src/harper.ts";
 
 const schema = new Schema({
@@ -272,4 +274,46 @@ test("a repeated failure is reported once until a run succeeds", () => {
   failures.succeed();
   failures.fail("third");
   assert.deepEqual(reported, ["first", "third"]);
+});
+
+function withStorage(storage, run) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    value: storage,
+    configurable: true,
+  });
+  try {
+    return run();
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  }
+}
+
+test("spell-check setting reads known values and rejects unknown storage", () => {
+  const values = new Map();
+  withStorage({
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  }, () => {
+    assert.equal(readSpellEnabled(), true, "missing setting means enabled");
+    writeSpellEnabled(false);
+    assert.equal(readSpellEnabled(), false);
+    writeSpellEnabled(true);
+    assert.equal(readSpellEnabled(), true);
+    values.set("spell.enabled", "");
+    assert.throws(() => readSpellEnabled(), /Unknown spell-check setting/);
+    values.set("spell.enabled", "maybe");
+    assert.throws(() => readSpellEnabled(), /Unknown spell-check setting: maybe/);
+  });
+});
+
+test("spell-check setting storage failures propagate", () => {
+  withStorage({
+    getItem: () => { throw new Error("storage unavailable"); },
+    setItem: () => { throw new Error("storage full"); },
+  }, () => {
+    assert.throws(() => readSpellEnabled(), /storage unavailable/);
+    assert.throws(() => writeSpellEnabled(false), /storage full/);
+  });
 });

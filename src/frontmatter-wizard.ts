@@ -95,7 +95,8 @@ function parseFlowList(value: string): string[] | null {
       if (end < 0) return null;
       try {
         items.push(JSON.parse(inner.slice(index, end + 1)) as string);
-      } catch {
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
         return null;
       }
       index = end + 1;
@@ -351,7 +352,8 @@ export function parseListInput(value: string): string[] {
           index = end + 1;
           continue;
         }
-      } catch {
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
         // Not a JSON string: keep the text as written.
       }
       items.push(literal.trim());

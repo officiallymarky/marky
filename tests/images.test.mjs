@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { imageSource } from "../src/images.ts";
+import { imageSource, remoteImagesAllowed, setRemoteImagesAllowed } from "../src/images.ts";
 
 const NOTES = "/home/me/notes/today.md";
 const file = (path) => ({ kind: "file", path });
@@ -57,4 +57,42 @@ test("an image with nothing to resolve shows nothing", () => {
   assert.deepEqual(imageSource("pic.png", null), { kind: "none" });
   assert.deepEqual(imageSource("javascript:alert(1)", NOTES), { kind: "none" });
   assert.deepEqual(imageSource("file://server/share/pic.png", NOTES), { kind: "none" });
+});
+
+test("malformed local URLs and percent escapes are rejected as unresolved", () => {
+  assert.deepEqual(imageSource("file:///%E0%A4%A", null), { kind: "none" });
+  assert.deepEqual(imageSource("file://[", NOTES), { kind: "none" });
+});
+
+test("remote images default off, round-trip, and reject unknown stored values", () => {
+  const values = new Map();
+  const events = [];
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "localStorage", {
+    value: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "document", {
+    value: { dispatchEvent: (event) => events.push(event.type) },
+    configurable: true,
+  });
+  try {
+    assert.equal(remoteImagesAllowed(), false);
+    setRemoteImagesAllowed(true);
+    assert.equal(remoteImagesAllowed(), true);
+    assert.deepEqual(events, ["marky-images-changed"]);
+    setRemoteImagesAllowed(false);
+    assert.equal(remoteImagesAllowed(), false);
+    values.set("images.remote", "yes");
+    assert.throws(() => remoteImagesAllowed(), /Unknown remote-image setting: yes/);
+  } finally {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete globalThis.localStorage;
+    if (originalDocument) Object.defineProperty(globalThis, "document", originalDocument);
+    else delete globalThis.document;
+  }
 });

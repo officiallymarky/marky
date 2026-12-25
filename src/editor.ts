@@ -8,6 +8,7 @@ import {
   serializerCtx,
   remarkCtx,
 } from "@milkdown/kit/core";
+import type { Ctx } from "@milkdown/kit/ctx";
 import {
   EditorState,
   NodeSelection,
@@ -262,9 +263,20 @@ export async function createEditor(
   await editor.create();
 
   const view = editor.action((ctx) => ctx.get(editorViewCtx));
+  const proseMirror = container.querySelector(".ProseMirror");
+  if (!(proseMirror instanceof HTMLElement)) {
+    try {
+      await editor.destroy();
+    } catch (destroyError) {
+      throw new Error(
+        "Editor mounted without a ProseMirror surface, and its cleanup failed",
+        { cause: destroyError },
+      );
+    }
+    throw new Error("Editor mounted without a ProseMirror surface");
+  }
   const find = createFindApi(view);
   const spelling = createSpellCheck(view, { onError });
-  const proseMirror = container.querySelector(".ProseMirror");
 
   /** Task lists are list items with a `checked` attr; gfm renders a checkbox. */
   const setTaskChecked = (checked: boolean): void => {
@@ -283,7 +295,6 @@ export async function createEditor(
 
 
   const updateFocusedBlock = () => {
-    if (!proseMirror) return;
     const blocks = Array.from(proseMirror.children) as Element[];
     const selection = window.getSelection();
     let target: Element | null = null;
@@ -320,7 +331,9 @@ export async function createEditor(
     avoid: string[] = [],
   ): void => {
     const fill = nodeType.createAndFill();
-    if (!fill) return;
+    if (!fill) {
+      throw new Error(`Cannot create an empty "${nodeType.name}" block for insertion`);
+    }
     // A selected block node (NodeSelection) must not be replaced by the
     // insert; move the caret after it first.
     if (view.state.selection instanceof NodeSelection) {
@@ -342,7 +355,7 @@ export async function createEditor(
     const { $from } = state.selection;
     const nearest = $from.after($from.depth);
     if (fits(nearest)) return;
-    for (let depth = $from.depth - 1; depth >= 0; depth -= 1) {
+    for (let depth = $from.depth - 1; depth > 0; depth -= 1) {
       const pos = $from.after(depth);
       if (fits(pos)) {
         view.dispatch(
@@ -353,6 +366,7 @@ export async function createEditor(
         return;
       }
     }
+    throw new Error(`No valid insertion point for a "${nodeType.name}" block`);
   };
 
   /** Inserts `node` as its own block, moving the caret into what follows. */
@@ -364,41 +378,39 @@ export async function createEditor(
     relocateForBlockInsert(view.state.schema.nodes.hr);
     dispatchBlockInsert(view.state.schema.nodes.hr.create());
   };
+  const runCommand = (command: (ctx: Ctx) => boolean): void => {
+    if (!editor.action(command)) {
+      throw new Error("This command cannot be applied to the current selection.");
+    }
+  };
+  const wrapList = (ordered: boolean): void => {
+    if (view.state.selection.$from.parent.type.name !== "paragraph") {
+      runCommand(callCommand(turnIntoTextCommand.key));
+    }
+    runCommand(ordered
+      ? callCommand(wrapInOrderedListCommand.key)
+      : callCommand(wrapInBulletListCommand.key));
+  };
   const toolbar = createSelectionToolbar({
     view,
+    onError: (error) => onError("Could not change the document", error),
     actions: {
-      bold: () => editor.action(callCommand(toggleStrongCommand.key)),
-      italic: () => editor.action(callCommand(toggleEmphasisCommand.key)),
-      code: () => editor.action(callCommand(toggleInlineCodeCommand.key)),
-      strike: () => editor.action(callCommand(toggleStrikethroughCommand.key)),
-      link: (href) => editor.action(callCommand(toggleLinkCommand.key, { href })),
-      image: (src, alt) =>
-        editor.action(callCommand(insertImageCommand.key, { src, alt })),
-      quote: () => editor.action(callCommand(wrapInBlockquoteCommand.key)),
-      // Lists can only wrap paragraph blocks: headings are converted first.
-      bullet: () => {
-        if (view.state.selection.$from.parent.type.name !== "paragraph") {
-          editor.action(callCommand(turnIntoTextCommand.key));
-        }
-        editor.action(callCommand(wrapInBulletListCommand.key));
-      },
-      ordered: () => {
-        if (view.state.selection.$from.parent.type.name !== "paragraph") {
-          editor.action(callCommand(turnIntoTextCommand.key));
-        }
-        editor.action(callCommand(wrapInOrderedListCommand.key));
-      },
+      bold: () => runCommand(callCommand(toggleStrongCommand.key)),
+      italic: () => runCommand(callCommand(toggleEmphasisCommand.key)),
+      code: () => runCommand(callCommand(toggleInlineCodeCommand.key)),
+      strike: () => runCommand(callCommand(toggleStrikethroughCommand.key)),
+      link: (href) => runCommand(callCommand(toggleLinkCommand.key, { href })),
+      image: (src, alt) => runCommand(callCommand(insertImageCommand.key, { src, alt })),
+      quote: () => runCommand(callCommand(wrapInBlockquoteCommand.key)),
+      bullet: () => wrapList(false),
+      ordered: () => wrapList(true),
       taskList: () => {
-        if (view.state.selection.$from.parent.type.name !== "paragraph") {
-          editor.action(callCommand(turnIntoTextCommand.key));
-        }
-        editor.action(callCommand(wrapInBulletListCommand.key));
+        wrapList(false);
         setTaskChecked(false);
       },
-      heading: (level) =>
-        editor.action(callCommand(wrapInHeadingCommand.key, level)),
-      paragraph: () => editor.action(callCommand(turnIntoTextCommand.key)),
-      codeBlock: () => editor.action(callCommand(createCodeBlockCommand.key)),
+      heading: (level) => runCommand(callCommand(wrapInHeadingCommand.key, level)),
+      paragraph: () => runCommand(callCommand(turnIntoTextCommand.key)),
+      codeBlock: () => runCommand(callCommand(createCodeBlockCommand.key)),
       insertCodeBlock: () => insert.codeBlock(),
       table: (rows, cols) => insert.table(rows, cols),
       horizontalRule: () => insert.horizontalRule(),
@@ -509,9 +521,7 @@ export async function createEditor(
     table: (rows: number, cols: number) => {
       leaveFootnoteDefinition();
       relocateForBlockInsert(view.state.schema.nodes.table, ["blockquote"]);
-      editor.action(
-        callCommand(insertTableCommand.key, { row: rows, col: cols }),
-      );
+      runCommand(callCommand(insertTableCommand.key, { row: rows, col: cols }));
     },
     horizontalRule: insertHr,
     codeBlock: insertCodeBlock,
@@ -536,8 +546,8 @@ export async function createEditor(
       headings: (source) => source === undefined
         ? collectTocHeadings(view.state.doc)
         : collectSourceHeadings(source, (body) =>
-            // remark parses mdast Root; traversal uses standard mdast fields (MarkdownNode adds an index signature).
-            editor.action((ctx) => ctx.get(remarkCtx).parse(body)) as MarkdownNode),
+          // remark parses mdast Root; traversal uses standard mdast fields (MarkdownNode adds an index signature).
+          editor.action((ctx) => ctx.get(remarkCtx).parse(body)) as MarkdownNode),
       top: (pos) => {
         const target = view.nodeDOM(pos);
         return target instanceof HTMLElement ? target.getBoundingClientRect().top : null;
@@ -555,10 +565,10 @@ export async function createEditor(
       let state =
         typeof snapshot === "string"
           ? EditorState.create({
-              schema: view.state.schema,
-              plugins: view.state.plugins,
-              doc: editor.action((ctx) => ctx.get(parserCtx)(snapshot)),
-            })
+            schema: view.state.schema,
+            plugins: view.state.plugins,
+            doc: editor.action((ctx) => ctx.get(parserCtx)(snapshot)),
+          })
           : snapshot;
       restoring = true;
       try {

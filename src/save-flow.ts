@@ -46,19 +46,34 @@ export function createSaveHandler(
       // A preceding Save As may have assigned this document a new path.
       const path = overwrite ? overwrite.path : saveAs ? null : document.path;
       const outcome = await write(path, content, overwrite !== undefined);
-      if (!outcome.path) return { kind: "cancelled" };
-      if (outcome.conflict) {
+      if (outcome === null || typeof outcome !== "object") {
+        throw new Error("Save returned no outcome");
+      }
+      if (outcome.path === null) return { kind: "cancelled" };
+      if (typeof outcome.path !== "string" || outcome.path.length === 0) {
+        throw new Error("Save returned an empty or missing path");
+      }
+      const savedPath = outcome.path;
+      if (typeof outcome.name !== "string" || outcome.name.length === 0) {
+        throw new Error("Save returned no file name for the destination");
+      }
+      const savedName = outcome.name;
+      const conflict = outcome.conflict ?? null;
+      if (conflict !== null && conflict !== "changed" && conflict !== "removed") {
+        throw new Error(`Save returned an unknown conflict kind: ${String(conflict)}`);
+      }
+      if (conflict) {
         if (document !== currentDocument()) return { kind: "stale" };
         return {
           kind: "conflict",
-          conflict: outcome.conflict,
+          conflict,
           session: document,
-          path: outcome.path,
-          name: outcome.name ?? document.name,
+          path: savedPath,
+          name: savedName,
         };
       }
-      document.path = outcome.path;
-      document.name = outcome.name ?? document.name;
+      document.path = savedPath;
+      document.name = savedName;
       document.state.markSaved(content);
       return document === currentDocument() ? { kind: "saved" } : { kind: "stale" };
     });

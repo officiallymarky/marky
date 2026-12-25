@@ -31,15 +31,19 @@ export const FONT_SIZES: readonly FontSizeOption[] = [
 const DEFAULT_FONT: FontId = "system";
 const DEFAULT_FONT_SIZE: FontSizeId = "medium";
 
-/** A stored value wins when it names an option; anything else keeps the default. */
+/** A stored value wins when it names an option; missing values keep the default. */
 export function resolveFont(stored: string | null): FontId {
-  return FONT_FAMILIES.some((font) => font.id === stored)
-    ? (stored as FontId)
-    : DEFAULT_FONT;
+  if (stored === null) return DEFAULT_FONT;
+  if (!FONT_FAMILIES.some((font) => font.id === stored)) {
+    throw new Error(`Unknown font: ${stored}`);
+  }
+  return stored as FontId;
 }
 
 export function resolveFontSize(stored: string | null): FontSizeId {
-  return FONT_SIZES.some((size) => size.id === stored)
-    ? (stored as FontSizeId)
-    : DEFAULT_FONT_SIZE;
+  if (stored === null) return DEFAULT_FONT_SIZE;
+  if (!FONT_SIZES.some((size) => size.id === stored)) {
+    throw new Error(`Unknown font size: ${stored}`);
+  }
+  return stored as FontSizeId;
 }

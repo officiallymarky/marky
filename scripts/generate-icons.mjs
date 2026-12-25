@@ -37,8 +37,10 @@ try {
   render(join(icons, "marky-small.svg"), small, [24, 30, 32, 44, 48, 64]);
   // At 16px the heading is noise; keep only the page and the bold m.
   const tinySource = join(temp, "tiny.svg");
-  writeFileSync(tinySource, readFileSync(join(icons, "marky-small.svg"), "utf8")
-    .replace(/  <g id="heading"[^>]*>[\s\S]*?<\/g>\n/, ""));
+  const smallSvg = readFileSync(join(icons, "marky-small.svg"), "utf8");
+  const tinySvg = smallSvg.replace(/  <g id="heading"[^>]*>[\s\S]*?<\/g>\n/, "");
+  if (tinySvg === smallSvg) throw new Error("marky-small.svg has no heading group to remove for the 16px icon");
+  writeFileSync(tinySource, tinySvg);
   render(tinySource, tiny, [16]);
 
   for (const name of readdirSync(full)) {
@@ -76,11 +78,19 @@ try {
   // Replace legacy 16/32px frames and Retina equivalents with the small artwork,
   // preserving Tauri's detailed 128–1024px macOS frames.
   const original = readFileSync(join(full, "icon.icns"));
+  if (original.length <= 8 || original.toString("ascii", 0, 4) !== "icns" ||
+    original.readUInt32BE(4) !== original.length) {
+    throw new Error("generated icon.icns has an invalid header");
+  }
   const replacements = new Set(["is32", "s8mk", "il32", "l8mk", "ic11", "ic12"]);
   const icnsFrames = [];
   for (let position = 8; position < original.length;) {
+    if (position + 8 > original.length) throw new Error("generated icon.icns has a truncated frame header");
     const type = original.toString("ascii", position, position + 4);
     const length = original.readUInt32BE(position + 4);
+    if (length < 8 || position + length > original.length) {
+      throw new Error(`generated icon.icns has an invalid ${type} frame length ${length}`);
+    }
     if (!replacements.has(type)) icnsFrames.push(original.subarray(position, position + length));
     position += length;
   }

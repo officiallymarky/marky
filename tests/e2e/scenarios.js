@@ -222,6 +222,70 @@ export async function runScenarios(harness) {
     );
   });
 
+  await record("a failed adopt leaves the open document in place", async (expect) => {
+    discardIfDirty(harness);
+    await open(harness, NOTES);
+    harness.reset();
+    harness.fail("adopt_document", 1);
+    await open(harness, {
+      path: "/tmp/adopt-fail.md",
+      name: "adopt-fail.md",
+      content: "# Other\n\nShould not replace the open document\n",
+    });
+    await waitForValue(() =>
+      harness.state.dialogs.find((dialog) => dialog.title === "Open failed"),
+    );
+
+    expect(
+      "the failed adopt is reported as an open failure",
+      harness.state.dialogs.some(
+        (dialog) =>
+          dialog.title === "Open failed" &&
+          String(dialog.message).includes("adopt_document was told to fail"),
+      ),
+      JSON.stringify(harness.state.dialogs),
+    );
+    expect(
+      "the existing document remains in the editor",
+      text(editor()).includes("Hello world"),
+      text(editor()),
+    );
+    expect(
+      "the existing file path remains in the status bar",
+      document.querySelector("#status-path")?.textContent === NOTES.path,
+      document.querySelector("#status-path")?.textContent,
+    );
+    expect(
+      "nothing is left unhandled",
+      harness.state.problems.length === 0,
+      harness.state.problems.join("; "),
+    );
+  });
+
+  await record("an unknown menu command is reported", async (expect) => {
+    harness.reset();
+    await menu(harness, "not-a-real-command");
+    await waitForValue(() =>
+      harness.state.dialogs.find((dialog) => dialog.title === "Could not run that command"),
+    );
+
+    const dialog = harness.state.dialogs.find(
+      (entry) => entry.title === "Could not run that command",
+    );
+    expect("the unknown command is reported", Boolean(dialog), JSON.stringify(harness.state.dialogs));
+    expect(
+      "the report names the unknown command",
+      String(dialog?.message).includes("Unknown menu command"),
+      dialog?.message,
+    );
+    expect(
+      "nothing is left unhandled",
+      harness.state.problems.length === 0,
+      harness.state.problems.join("; "),
+    );
+  });
+
+
   await record("saving writes the buffer and clears the unsaved mark", async (expect) => {
     discardIfDirty(harness);
     await open(harness, NOTES);

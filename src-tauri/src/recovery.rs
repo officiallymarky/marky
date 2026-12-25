@@ -102,19 +102,45 @@ struct StoredSnapshot<'a> {
 /// filesystem-plus-sidecar phase of write, list, and discard, so no instance
 /// can remove or recreate a sidecar while another one is between opening it
 /// and locking it. The guard file is created once and never removed.
-struct DirectoryGuard<'a>(&'a File);
+struct DirectoryGuard<'a>(Option<&'a File>);
 
 impl DirectoryGuard<'_> {
     fn acquire(file: &File) -> io::Result<DirectoryGuard<'_>> {
         file.lock()
             .map_err(|e| io::Error::other(format!("recovery store guard cannot be locked: {e}")))?;
-        Ok(DirectoryGuard(file))
+        Ok(DirectoryGuard(Some(file)))
+    }
+
+    fn release(mut self) -> io::Result<()> {
+        let file = self
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("recovery store guard was already released"))?;
+        file.unlock().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("recovery store guard cannot be released: {error}"),
+            )
+        })
     }
 }
 
 impl Drop for DirectoryGuard<'_> {
     fn drop(&mut self) {
-        unlock_quietly(self.0);
+        if let Some(file) = self.0.take() {
+            if let Err(error) = file.unlock() {
+                eprintln!("cannot release recovery store guard: {error}");
+            }
+        }
+    }
+}
+
+fn finish_guard<T>(guard: DirectoryGuard<'_>, result: io::Result<T>) -> io::Result<T> {
+    match (result, guard.release()) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup)) => Err(with_cleanup_error(error, cleanup)),
     }
 }
 
@@ -140,6 +166,10 @@ impl RecoveryStore {
         })
     }
 
+    fn lock_table(&self) -> io::Result<std::sync::MutexGuard<'_, HashMap<String, File>>> {
+        self.locks.lock().map_err(|_| io::Error::other("recovery lock table unavailable"))
+    }
+
     /// Writes or replaces the snapshot for `snapshot.id`, taking the per-id
     /// advisory lock for this session if it is not held yet. A failed write
     /// preserves the previous snapshot and keeps the lock. The directory
@@ -147,16 +177,19 @@ impl RecoveryStore {
     /// the sidecar mid-operation.
     pub(crate) fn write(&self, snapshot: &RecoveryWrite) -> io::Result<()> {
         let id = snapshot_id(&snapshot.id)?;
-        let mut locks = self.locks.lock().expect("recovery lock table");
-        let _guard = DirectoryGuard::acquire(&self.guard)?;
-        self.ensure_locked(&mut locks, id)?;
-        let record = StoredSnapshot {
-            snapshot,
-            updated_at: now_millis(),
-        };
-        let serialized = serde_json::to_vec(&record)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_replace(&self.snapshot_path(id), &serialized)
+        let mut locks = self.lock_table()?;
+        let guard = DirectoryGuard::acquire(&self.guard)?;
+        let result = (|| {
+            self.ensure_locked(&mut locks, id)?;
+            let record = StoredSnapshot {
+                snapshot,
+                updated_at: now_millis()?,
+            };
+            let serialized = serde_json::to_vec(&record)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            atomic_replace(&self.snapshot_path(id), &serialized)
+        })();
+        finish_guard(guard, result)
     }
 
     /// Returns the orphan snapshots (left by crashed instances) and claims
@@ -168,62 +201,80 @@ impl RecoveryStore {
     /// listing runs under the directory guard, and a guard failure is
     /// reported as a listing error.
     pub(crate) fn list(&self) -> RecoveryListing {
-        let mut listing = RecoveryListing::default();
-        let mut locks = self.locks.lock().expect("recovery lock table");
-        let _guard = match DirectoryGuard::acquire(&self.guard) {
+        let mut locks = match self.lock_table() {
+            Ok(locks) => locks,
+            Err(error) => return RecoveryListing {
+                snapshots: Vec::new(),
+                errors: vec![error.to_string()],
+            },
+        };
+        let guard = match DirectoryGuard::acquire(&self.guard) {
             Ok(guard) => guard,
-            Err(e) => {
+            Err(error) => {
+                let mut listing = RecoveryListing::default();
                 listing.errors.push(format!(
-                    "recovery directory {} cannot be locked for listing: {e}",
+                    "recovery directory {} cannot be locked for listing: {error}",
                     self.root.display()
                 ));
                 return listing;
             }
         };
-        let mut candidates = Vec::new();
-        match fs::read_dir(self.root.as_path()) {
-            Ok(entries) => {
-                for entry in entries {
-                    let Ok(entry) = entry else {
-                        listing
-                            .errors
-                            .push("a recovery directory entry cannot be read".to_string());
-                        continue;
-                    };
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str() else {
-                        continue;
-                    };
-                    let Some(id) = name.strip_suffix(SNAPSHOT_SUFFIX) else {
-                        continue;
-                    };
-                    if !is_canonical_uuid(id) {
-                        continue; // not one of ours; leave it alone
+        let mut listing = (|| -> RecoveryListing {
+            let mut listing = RecoveryListing::default();
+            let mut candidates = Vec::new();
+            match fs::read_dir(self.root.as_path()) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                listing.errors.push(format!(
+                                    "a recovery directory entry cannot be read: {error}"
+                                ));
+                                continue;
+                            }
+                        };
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else {
+                            continue;
+                        };
+                        let Some(id) = name.strip_suffix(SNAPSHOT_SUFFIX) else {
+                            continue;
+                        };
+                        if !is_canonical_uuid(id) {
+                            continue; // not one of ours; leave it alone
+                        }
+                        candidates.push((id.to_string(), entry.path()));
                     }
-                    candidates.push((id.to_string(), entry.path()));
+                }
+                Err(error) => {
+                    listing.errors.push(format!(
+                        "recovery directory {} cannot be listed: {error}",
+                        self.root.display()
+                    ));
+                    return listing;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return listing,
-            Err(e) => {
-                listing.errors.push(format!(
-                    "recovery directory {} cannot be listed: {e}",
-                    self.root.display()
-                ));
-                return listing;
+            candidates.sort();
+            for (id, json_path) in candidates {
+                let lock_path = self.lock_path(&id);
+                match claim_orphan(&mut locks, &id, &json_path, &lock_path) {
+                    Ok(Some(snapshot)) => listing.snapshots.push(snapshot),
+                    Ok(None) => {}
+                    Err(message) => listing.errors.push(message),
+                }
             }
+            listing
+                .snapshots
+                .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
+            listing
+        })();
+        if let Err(error) = guard.release() {
+            listing.errors.push(format!(
+                "recovery directory {}: {error}",
+                self.root.display()
+            ));
         }
-        candidates.sort();
-        for (id, json_path) in candidates {
-            let lock_path = self.lock_path(&id);
-            match claim_orphan(&mut locks, &id, &json_path, &lock_path) {
-                Ok(Some(snapshot)) => listing.snapshots.push(snapshot),
-                Ok(None) => {}
-                Err(message) => listing.errors.push(message),
-            }
-        }
-        listing
-            .snapshots
-            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
         listing
     }
 
@@ -237,50 +288,67 @@ impl RecoveryStore {
         let id = snapshot_id(id)?;
         let json_path = self.snapshot_path(id);
         let lock_path = self.lock_path(id);
-        let mut locks = self.locks.lock().expect("recovery lock table");
-        let _guard = DirectoryGuard::acquire(&self.guard)?;
-        if locks.contains_key(id) {
-            let removed = remove_snapshot(&self.root, &json_path, &lock_path);
-            // Keep the live claim only while the sidecar pathname exists; a
-            // sidecar unlinked by this call (even when a later fsync failed)
-            // leaves a stale inode that must not stay in the table.
-            if fs::symlink_metadata(&lock_path)
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            {
-                locks.remove(id); // dropping the fd releases the advisory lock
-            }
-            return removed;
-        }
-        if let Some(message) = planted_link(&lock_path) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
-        }
-        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
-            Ok(file) => file,
-            // Without a lock file no instance can hold this id, so there is
-            // nothing live to protect: remove the snapshot if it is there.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return match fs::remove_file(&json_path) {
-                    Ok(()) => sync_directory(&self.root),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
+        let mut locks = self.lock_table()?;
+        let guard = DirectoryGuard::acquire(&self.guard)?;
+        let result = (|| -> io::Result<()> {
+            if locks.contains_key(id) {
+                let removed = remove_snapshot(&self.root, &json_path, &lock_path);
+                // Keep the live claim only while the sidecar pathname exists; a
+                // sidecar unlinked by this call (even when a later fsync failed)
+                // leaves a stale inode that must not stay in the table.
+                return match fs::symlink_metadata(&lock_path) {
+                    Ok(_) => removed,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        locks.remove(id); // dropping the fd releases the advisory lock
+                        removed
+                    }
+                    Err(error) => {
+                        let cleanup = io::Error::new(
+                            error.kind(),
+                            format!(
+                                "cannot verify removal of recovery lock {}: {error}",
+                                lock_path.display()
+                            ),
+                        );
+                        Err(match removed {
+                            Ok(()) => cleanup,
+                            Err(primary) => with_cleanup_error(primary, cleanup),
+                        })
+                    }
                 };
             }
-            Err(e) => return Err(e),
-        };
-        match file.try_lock() {
-            Err(TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!(
-                    "recovery snapshot {id} is active in another instance and cannot be discarded"
-                ),
-            )),
-            Err(TryLockError::Error(e)) => Err(e),
-            Ok(()) => {
-                let removed = remove_snapshot(&self.root, &json_path, &lock_path);
-                drop(file);
-                removed
+            if let Some(message) = planted_link(&lock_path) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
             }
-        }
+            let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(file) => file,
+                // Without a lock file no instance can hold this id, so there is
+                // nothing live to protect: remove the snapshot if it is there.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return match fs::remove_file(&json_path) {
+                        Ok(()) => sync_directory(&self.root),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                }
+                Err(e) => return Err(e),
+            };
+            match file.try_lock() {
+                Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "recovery snapshot {id} is active in another instance and cannot be discarded"
+                    ),
+                )),
+                Err(TryLockError::Error(e)) => Err(e),
+                Ok(()) => {
+                    let removed = remove_snapshot(&self.root, &json_path, &lock_path);
+                    drop(file);
+                    removed
+                }
+            }
+        })();
+        finish_guard(guard, result)
     }
 
     /// Drops this instance's claim on a snapshot without deleting it, so a
@@ -288,9 +356,14 @@ impl RecoveryStore {
     /// id stays writable: a later write simply locks it again.
     pub(crate) fn release(&self, id: &str) -> io::Result<()> {
         let id = snapshot_id(id)?;
-        let mut locks = self.locks.lock().expect("recovery lock table");
+        let mut locks = self.lock_table()?;
         if let Some(file) = locks.remove(id) {
-            unlock_quietly(&file);
+            file.unlock().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("recovery snapshot {id} lock cannot be released: {error}"),
+                )
+            })?;
         }
         Ok(())
     }
@@ -301,19 +374,24 @@ impl RecoveryStore {
     /// the user's unsaved writing, kept until the user discards them.
     pub(crate) fn read(&self, id: &str) -> io::Result<RecoverySnapshot> {
         let id = snapshot_id(id)?;
-        let _guard = DirectoryGuard::acquire(&self.guard)?;
-        let json_path = self.snapshot_path(id);
-        if let Some(message) = planted_link(&json_path) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
-        }
-        if !json_path.try_exists()? {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("recovery snapshot {id} is not present"),
-            ));
-        }
-        read_snapshot(id, &json_path)
-            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+        // Serialize access to the shared guard descriptor within this process.
+        let _locks = self.lock_table()?;
+        let guard = DirectoryGuard::acquire(&self.guard)?;
+        let result = (|| -> io::Result<RecoverySnapshot> {
+            let json_path = self.snapshot_path(id);
+            if let Some(message) = planted_link(&json_path) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+            }
+            if !json_path.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("recovery snapshot {id} is not present"),
+                ));
+            }
+            read_snapshot(id, &json_path)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+        })();
+        finish_guard(guard, result)
     }
 
     fn snapshot_path(&self, id: &str) -> PathBuf {
@@ -382,18 +460,24 @@ fn claim_orphan(
         }
     }
     if let Some(message) = planted_link(json_path) {
-        unlock_quietly(&file);
-        return Err(message);
+        return Err(unlock_after_error(message, &file, id, lock_path));
     }
     match read_summary(id, json_path) {
         Ok(snapshot) => {
             locks.insert(id.to_string(), file);
             Ok(Some(snapshot))
         }
-        Err(message) => {
-            unlock_quietly(&file);
-            Err(message)
-        }
+        Err(message) => Err(unlock_after_error(message, &file, id, lock_path)),
+    }
+}
+
+fn unlock_after_error(primary: String, file: &File, id: &str, lock_path: &Path) -> String {
+    match file.unlock() {
+        Ok(()) => primary,
+        Err(error) => format!(
+            "{primary}; recovery snapshot {id} lock at {} cannot be released: {error}",
+            lock_path.display()
+        ),
     }
 }
 
@@ -558,45 +642,68 @@ fn atomic_replace(path: &Path, payload: &[u8]) -> io::Result<()> {
         "{TEMP_PREFIX}{}-{}-{}.tmp",
         std::process::id(),
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed),
-        now_millis()
+        now_millis()?
     ));
-    let written = (|| -> io::Result<()> {
-        let mut file = private_options().write(true).create_new(true).open(&temp)?;
-        file.write_all(payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
+    let mut file = private_options().write(true).create_new(true).open(&temp)?;
+    let written = file.write_all(payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        return Err(cleanup_temp_after_failure(error, &temp));
     }
-    if let Err(e) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
+    if let Err(error) = fs::rename(&temp, path) {
+        return Err(cleanup_temp_after_failure(error, &temp));
     }
     sync_directory(parent)
 }
 
-fn unlock_quietly(file: &File) {
-    let _ = file.unlock();
+fn cleanup_temp_after_failure(error: io::Error, temp: &Path) -> io::Error {
+    match fs::remove_file(temp) {
+        Ok(()) => error,
+        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error,
+        Err(cleanup) => with_cleanup_error(
+            error,
+            io::Error::new(
+                cleanup.kind(),
+                format!(
+                    "could not remove recovery temp file {}: {cleanup}",
+                    temp.display()
+                ),
+            ),
+        ),
+    }
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+fn with_cleanup_error(primary: io::Error, cleanup: io::Error) -> io::Error {
+    io::Error::new(primary.kind(), format!("{primary}; {cleanup}"))
+}
+
+fn millis_since_epoch(time: SystemTime) -> io::Result<u64> {
+    let elapsed = time.duration_since(UNIX_EPOCH).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("system clock is before the Unix epoch: {error}"),
+        )
+    })?;
+    u64::try_from(elapsed.as_millis())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "system clock is too far ahead"))
+}
+
+fn now_millis() -> io::Result<u64> {
+    millis_since_epoch(SystemTime::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_canonical_uuid, now_millis, RecoveryListing, RecoverySnapshot, RecoveryStore,
-        RecoveryWrite, LOCK_SUFFIX, SNAPSHOT_SUFFIX,
+        cleanup_temp_after_failure, is_canonical_uuid, millis_since_epoch, now_millis,
+        RecoveryListing, RecoverySnapshot, RecoveryStore, RecoveryWrite, LOCK_SUFFIX,
+        SNAPSHOT_SUFFIX,
     };
     use std::fs::{self, File};
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
 
     static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -628,7 +735,14 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "cannot remove recovery test directory {}: {error}",
+                        self.0.display()
+                    );
+                }
+            }
         }
     }
 
@@ -805,7 +919,7 @@ mod tests {
             path: None,
             name: "mismatched".to_string(),
             content: "".to_string(),
-            updated_at: now_millis(),
+            updated_at: now_millis().unwrap(),
         })
         .unwrap();
         fs::write(dir.snapshot_path(&uuid(3)), mismatched).unwrap();
@@ -998,6 +1112,35 @@ mod tests {
     }
 
     #[test]
+    fn clock_before_the_epoch_is_an_error_not_a_zero_timestamp() {
+        let before_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("pre-epoch system time is representable");
+        let error = millis_since_epoch(before_epoch).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("before the Unix epoch"));
+    }
+
+    #[test]
+    fn temp_cleanup_failure_is_reported_with_the_snapshot_write_error() {
+        let dir = TempDir::new();
+        let temp = dir.path().join("leftover.tmp");
+        fs::create_dir(&temp).unwrap();
+        let primary = io::Error::new(io::ErrorKind::PermissionDenied, "write failed");
+
+        let combined = cleanup_temp_after_failure(primary, &temp);
+
+        assert_eq!(combined.kind(), io::ErrorKind::PermissionDenied);
+        let message = combined.to_string();
+        assert!(message.contains("write failed"), "message was {message}");
+        assert!(
+            message.contains("could not remove recovery temp file"),
+            "message was {message}"
+        );
+        fs::remove_dir(&temp).unwrap();
+    }
+
+    #[test]
     fn canonical_uuid_check_matches_the_exact_shape() {
         assert!(is_canonical_uuid(&uuid(0xab)));
         assert!(!is_canonical_uuid(&uuid(0xab).to_uppercase()));
@@ -1005,6 +1148,19 @@ mod tests {
         assert!(!is_canonical_uuid(&uuid(7)[..35]));
         assert!(!is_canonical_uuid("00000007-0000-0000-0000-00000000000z"));
         assert!(!is_canonical_uuid(""));
+    }
+
+    #[test]
+    fn listing_reports_a_missing_directory_instead_of_claiming_there_are_no_backups() {
+        let dir = TempDir::new();
+        let store = store_for(&dir);
+        fs::remove_dir_all(dir.path()).unwrap();
+
+        let listing = store.list();
+
+        assert!(listing.snapshots.is_empty());
+        assert_eq!(listing.errors.len(), 1);
+        assert!(listing.errors[0].contains("cannot be listed"));
     }
 
     #[test]
