@@ -277,11 +277,29 @@ fn read_tracked_document_with(
     })
 }
 
+// Windows can report NotFound for a child of a regular file. Only a missing
+// leaf in an existing directory is a destination we can create or recreate.
+fn check_missing_destination(path: &Path, error: io::Error) -> io::Result<()> {
+    if error.kind() != io::ErrorKind::NotFound || path.file_name().is_none() {
+        return Err(error);
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !fs::metadata(parent)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, "document parent is not a directory"));
+    }
+    Ok(())
+}
+
 fn detect_conflict(expected: &FileIdentity, path: &Path) -> io::Result<Option<ConflictKind>> {
     match FileIdentity::read(path) {
         Ok(current) => Ok((current != *expected).then_some(ConflictKind::Changed)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(ConflictKind::Removed)),
-        Err(error) => Err(error),
+        Err(error) => {
+            check_missing_destination(path, error)?;
+            Ok(Some(ConflictKind::Removed))
+        }
     }
 }
 
@@ -292,8 +310,10 @@ fn detect_conflict(expected: &FileIdentity, path: &Path) -> io::Result<Option<Co
 /// user's documents. Only a missing destination has no version to protect.
 fn lock_destination(path: &Path) -> io::Result<Option<File>> {
     match fs::metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => {
+            check_missing_destination(path, error)?;
+            return Ok(None);
+        }
         Ok(metadata) if !metadata.is_file() => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
         }
@@ -356,11 +376,13 @@ fn document_status(identities: &DocumentIdentities, path: &str) -> io::Result<Do
             status: "changed",
             token: current.token(),
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => DocumentStatus {
-            status: "removed",
-            token: "removed".to_string(),
-        },
-        Err(error) => return Err(error),
+        Err(error) => {
+            check_missing_destination(Path::new(path), error)?;
+            DocumentStatus {
+                status: "removed",
+                token: "removed".to_string(),
+            }
+        }
     })
 }
 
@@ -1962,6 +1984,24 @@ mod tests {
         let identities = DocumentIdentities::default();
         identities.remember(key, FileIdentity::read(&path).unwrap()).unwrap();
         assert!(lock_destination(&invalid).is_err());
+        assert!(document_status(&identities, key).is_err());
+        assert!(save_to_path(&identities, key, "edit", false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "unchanged");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_missing_parent_is_not_a_removed_document() {
+        let directory = temporary_directory();
+        let parent = directory.join("notes");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("child.md");
+        let key = path.to_str().unwrap();
+        let identities = DocumentIdentities::default();
+        save_to_path(&identities, key, "original", false).unwrap();
+        fs::remove_dir_all(&parent).unwrap();
+
+        assert!(lock_destination(&path).is_err());
         assert!(document_status(&identities, key).is_err());
         assert!(save_to_path(&identities, key, "edit", false).is_err());
         fs::remove_dir_all(directory).unwrap();
