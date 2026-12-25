@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "marky"
-version = "0.12.9"
+version = "0.12.10"
 dependencies = [
  "gtk",
  "percent-encoding",

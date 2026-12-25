@@ -533,6 +533,7 @@ impl WriteFailure {
 
 /// Writes in place (the file cannot be replaced) and reports the identity of
 /// the bytes stored, read from the open descriptor.
+#[cfg(unix)]
 fn write_in_place(path: &Path, content: &str) -> Result<FileIdentity, WriteFailure> {
     let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
     file.write_all(content.as_bytes())?;
@@ -578,16 +579,23 @@ fn canonicalize_for_write(path: &Path) -> io::Result<PathBuf> {
 /// bytes. That identity comes from the written descriptor, never from a later
 /// stat of the pathname, which another writer may already have replaced.
 fn atomic_write(path: &Path, content: &str) -> Result<FileIdentity, WriteFailure> {
-    atomic_write_with(path, content, read_extended_attributes)
+    atomic_write_with(
+        path,
+        content,
+        read_extended_attributes,
+        write_extended_attributes,
+    )
 }
 
 /// Replaces `path` with `content`, carrying the extended attributes that
-/// `read_attributes` reports. The reader is injected so a filesystem without
-/// extended-attribute support can be exercised without one.
+/// `read_attributes` reports. The callbacks are injected so a filesystem
+/// without extended-attribute support or a refused write can be exercised
+/// without one.
 fn atomic_write_with(
     path: &Path,
     content: &str,
     read_attributes: impl Fn(&Path) -> io::Result<Vec<(std::ffi::OsString, Vec<u8>)>>,
+    write_attributes: impl Fn(&Path, &[(std::ffi::OsString, Vec<u8>)]) -> io::Result<()>,
 ) -> Result<FileIdentity, WriteFailure> {
     let write_path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => canonicalize_for_write(path)?,
@@ -684,7 +692,7 @@ fn atomic_write_with(
             }
             file.write_all(content.as_bytes())?;
             if let Some(attributes) = &attributes {
-                write_extended_attributes(&temp_path, attributes)?;
+                write_attributes(&temp_path, attributes)?;
             }
             if let Some(metadata) = &metadata {
                 file.set_permissions(metadata.permissions())?;
@@ -1096,6 +1104,8 @@ mod tests {
     };
     #[cfg(unix)]
     use super::{atomic_write_with, chosen_path, FilePath};
+    #[cfg(target_os = "linux")]
+    use super::write_extended_attributes;
     use std::fs;
     #[cfg(unix)]
     use std::io;
@@ -1347,9 +1357,12 @@ mod tests {
         fs::write(&path, "old content").unwrap();
         let old_inode = fs::metadata(&path).unwrap().ino();
 
-        let result = atomic_write_with(&path, "new content", |_| {
-            Err(io::Error::from(io::ErrorKind::Unsupported))
-        });
+        let result = atomic_write_with(
+            &path,
+            "new content",
+            |_| Err(io::Error::from(io::ErrorKind::Unsupported)),
+            |_, _| Ok(()),
+        );
         let new_inode = fs::metadata(&path).unwrap().ino();
         let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1370,12 +1383,15 @@ mod tests {
         fs::write(&path, "old content").unwrap();
         let old_inode = fs::metadata(&path).unwrap().ino();
 
-        let result = atomic_write_with(&path, "new content", |_| {
-            Ok(vec![(
-                std::ffi::OsString::from("bogus.marky-test"),
+        let result = atomic_write_with(
+            &path,
+            "new content",
+            |_| Ok(vec![(
+                std::ffi::OsString::from("user.marky-test"),
                 b"value".to_vec(),
-            )])
-        });
+            )]),
+            |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        );
         let new_inode = fs::metadata(&path).unwrap().ino();
         let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1396,12 +1412,15 @@ mod tests {
         fs::write(&path, "old content").unwrap();
         let old_inode = fs::metadata(&path).unwrap().ino();
 
-        let result = atomic_write_with(&path, "new content", |_| {
-            Ok(vec![(
+        let result = atomic_write_with(
+            &path,
+            "new content",
+            |_| Ok(vec![(
                 std::ffi::OsString::from("trusted.marky-test"),
                 b"value".to_vec(),
-            )])
-        });
+            )]),
+            write_extended_attributes,
+        );
         let new_inode = fs::metadata(&path).unwrap().ino();
         let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1460,9 +1479,12 @@ mod tests {
         fs::write(&path, "old content").unwrap();
         let old_inode = fs::metadata(&path).unwrap().ino();
 
-        let result = atomic_write_with(&path, "new content", |_| {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        });
+        let result = atomic_write_with(
+            &path,
+            "new content",
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |_, _| Ok(()),
+        );
         let new_inode = fs::metadata(&path).unwrap().ino();
         let contents = fs::read_to_string(&path).unwrap();
         fs::remove_dir_all(directory).unwrap();
